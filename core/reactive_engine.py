@@ -49,13 +49,16 @@ from .workshop.panel import Panel
 from .workshop.workers import Workers, copy_to_inbox
 from .internal_constants import (
     TOOL_STUB_KEEP_TURNS, PRIME_CONTEXT_TEMPLATE, format_size, model_max_output,
-    RECENT_MAP_MIN, WORKSHOP_BROWSER_PROMPT, WORKSHOP_DM_LINE, WORKSHOP_PROMPT,
-    WORKSHOP_SHELF_LINE, WORKSHOP_TURN_WALL_CLOCK_SECONDS,
+    RECENT_MAP_MIN, WORKSHOP_BROWSER_PROMPT, WORKSHOP_DESKTOP_PROMPT, WORKSHOP_DM_LINE,
+    WORKSHOP_PROMPT, WORKSHOP_SCREENSHOTS_PER_TURN, WORKSHOP_SHELF_LINE,
+    WORKSHOP_TURN_WALL_CLOCK_SECONDS,
 )
 from tools.discord_tools import DiscordToolExecutor, get_discord_tools
 from tools.skills_tool import run_request_skill, SKILL_READ_TOOL, SKILL_REQUEST_TOOL
 from tools.bash_tool import BASH_TOOL, run_bash
-from tools.browser_tools import BROWSER_TOOL, desktop_enabled, run_browser
+from tools.browser_tools import BROWSER_TOOL, run_browser
+from tools.desktop_tools import (desktop_enabled, desktop_pixel_enabled,
+                                 get_desktop_tool, run_desktop)
 from tools.editor_tool import EDITOR_NAME, EDITOR_SCHEMA, run_editor
 from tools.network_access_tool import NETWORK_ACCESS_TOOL, run_request_network_access
 from tools.delegate_tool import DELEGATE_TOOL
@@ -191,6 +194,7 @@ class ToolLoopResult:
     # Explicit silence: the model called stay_silent. Any final text is
     # private reasoning and must never be posted.
     stayed_silent: bool = False
+    screenshots: int = 0  # image blocks already returned this turn (browser/desktop)
     # Reaction-only decision: add_reaction is the whole response. The turn
     # ends silently - no text is posted after it.
     reaction_used: bool = False
@@ -1165,6 +1169,10 @@ class ReactiveEngine:
                 tools.append(BROWSER_TOOL)
                 if system_blocks:
                     system_blocks[0]["text"] += "\n\n" + WORKSHOP_BROWSER_PROMPT
+            if desktop_pixel_enabled(self.config):
+                tools.append(get_desktop_tool(getattr(self.config.api, "vision", True)))
+                if system_blocks:
+                    system_blocks[0]["text"] += "\n\n" + WORKSHOP_DESKTOP_PROMPT
 
         if self.discord_tool_executor:
             tools.extend(get_discord_tools())
@@ -1438,10 +1446,16 @@ class ReactiveEngine:
                         mentioned = allowed_urls_from_messages(
                             getattr(conversation_state, "messages", []))
                         mentioned |= urls_in_text(getattr(message, "content", "") or "")
+                        remaining = WORKSHOP_SCREENSHOTS_PER_TURN - (
+                            getattr(loop_result, "screenshots", 0) if loop_result else 0)
+                        shot_budget = [remaining]
                         browser_result = await run_browser(
                             self.workshop, block.input, server_id=server_id,
                             channel_id=channel_id, parent_id=parent_id,
-                            is_thread=is_thread, user_urls=mentioned)
+                            is_thread=is_thread, user_urls=mentioned,
+                            screenshot_budget=shot_budget)
+                        if loop_result is not None:
+                            loop_result.screenshots += remaining - shot_budget[0]
                         if isinstance(browser_result, dict) and browser_result.get("file_data"):
                             tr, _ = await self._build_attachment_tool_result(
                                 browser_result, block.id, conversation_state,
@@ -1456,6 +1470,40 @@ class ReactiveEngine:
                         tool_results.append({
                             "type": "tool_result", "tool_use_id": block.id,
                             "content": (f"browser hit an unexpected error "
+                                        f"({type(e).__name__}: {e})."), "is_error": True})
+
+            elif block.name == "desktop":
+                note("workshop", "desktop", (block.input.get("action") or "?"))
+                if self.workshop is None:
+                    tool_results.append(self._workshop_tool(
+                        block, lambda: "The workshop isn't available here."))
+                else:
+                    try:
+                        remaining = WORKSHOP_SCREENSHOTS_PER_TURN - (
+                            getattr(loop_result, "screenshots", 0) if loop_result else 0)
+                        shot_budget = [remaining]
+                        desktop_result = await run_desktop(
+                            self.workshop, block.input, server_id=server_id,
+                            channel_id=channel_id, parent_id=parent_id,
+                            is_thread=is_thread,
+                            vision=getattr(self.config.api, "vision", True),
+                            screenshot_budget=shot_budget)
+                        if loop_result is not None:
+                            loop_result.screenshots += remaining - shot_budget[0]
+                        if isinstance(desktop_result, dict) and desktop_result.get("file_data"):
+                            tr, _ = await self._build_attachment_tool_result(
+                                desktop_result, block.id, conversation_state,
+                                message=message, server_id=server_id, channel_id=channel_id)
+                            tool_results.append(tr)
+                        else:
+                            tool_results.append({"type": "tool_result",
+                                                 "tool_use_id": block.id,
+                                                 "content": desktop_result})
+                    except Exception as e:
+                        logger.error(f"desktop failed unexpectedly: {e!r}", exc_info=True)
+                        tool_results.append({
+                            "type": "tool_result", "tool_use_id": block.id,
+                            "content": (f"desktop hit an unexpected error "
                                         f"({type(e).__name__}: {e})."), "is_error": True})
 
             elif block.name == "delegate":
@@ -1650,7 +1698,7 @@ class ReactiveEngine:
         loop_iteration = 0
         started = time.monotonic()
         workshop_turn = any(
-            (t.get("name") or t.get("type")) in ("bash", "browser")
+            (t.get("name") or t.get("type")) in ("bash", "browser", "desktop")
             for t in (api_params.get("tools") or []))
         cap = WORKSHOP_TOOL_LOOP_ITERATIONS if workshop_turn else MAX_TOOL_LOOP_ITERATIONS
         # web_fetch provenance (0.15.0): URLs from user turns (never tool

@@ -21,14 +21,9 @@ from core.internal_constants import (
 )
 from core.workshop.backend import SandboxUnavailable
 from core.workshop.service import WorkshopUnavailable
+from tools.desktop_tools import desktop_enabled, shot_budget_message, take_shot
 
 ACTIONS = ("open", "navigate", "click", "type", "press", "snapshot", "screenshot", "back")
-
-
-def desktop_enabled(config) -> bool:
-    """Is the browser layer on for this bot (the shell workshop still has to
-    be on in the conversation's scope)?"""
-    return getattr(getattr(config, "workshop", None), "desktop", "off") == "browser"
 
 
 BROWSER_TOOL = {
@@ -79,9 +74,12 @@ SETUP_SCRIPT = r"""#!/bin/bash
 set -e
 mkdir -p /workspace/.browser/browsers
 python3 -m pip install -q --no-cache-dir --disable-pip-version-check playwright
-export PLAYWRIGHT_BROWSERS_PATH=/workspace/.browser/browsers
-python3 -m playwright install chromium
-python3 -m playwright install-deps chromium
+# In desktop mode apt already installed Chromium; don't download a second one.
+if [ ! -x /usr/bin/chromium ]; then
+  export PLAYWRIGHT_BROWSERS_PATH=/workspace/.browser/browsers
+  python3 -m playwright install chromium
+  python3 -m playwright install-deps chromium
+fi
 touch /etc/.da-browser-ready
 touch /workspace/.browser/ready
 echo 'browser ready'
@@ -161,11 +159,12 @@ def main():
     out = {"ok": False}
     try:
         from playwright.sync_api import sync_playwright
+        kw = {"executable_path": "/usr/bin/chromium"} if pathlib.Path("/usr/bin/chromium").exists() else {}
         with sync_playwright() as p:
             ctx = p.chromium.launch_persistent_context(
                 user_data_dir=str(BASE / "profile"), headless=True, proxy=proxy_kwargs(),
                 viewport={"width": 1024, "height": 768},
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"], **kw)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             detail = call(page, action, a)
             state["url"] = page.url
@@ -192,12 +191,15 @@ main()
 
 
 async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
-                      parent_id=None, is_thread=False, user_urls=None) -> dict | str:
+                      parent_id=None, is_thread=False, user_urls=None,
+                      screenshot_budget=None) -> dict | str:
     """Run one browser action. Returns a structured dict for screenshots
     (reused by the tool-result image path) or plain text for everything else."""
     action = (tool_input.get("action") or "").strip()
     if action not in ACTIONS:
         return f"Error: browser action must be one of {', '.join(ACTIONS)}."
+    if action == "screenshot" and not take_shot(screenshot_budget):
+        return shot_budget_message()
     scope = workshop.scope_for_turn(server_id, channel_id, parent_id=parent_id,
                                     is_thread=is_thread)
     name = await workshop.sandbox(scope)

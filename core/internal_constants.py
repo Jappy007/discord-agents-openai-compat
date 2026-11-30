@@ -414,6 +414,9 @@ WORKSHOP_DM_LINE = " This one belongs to this DM alone."
 WORKSHOP_BROWSER_PROMPT = """<browser>
 You can use a real browser in your workshop with the `browser` tool. `snapshot` reads the page as text and is cheap; `screenshot` shows pixels and costs more, so use it when layout matters. `open`, `click`, `type`, `press` and `back` act on the page. It keeps your logins between turns. Downloads and files stay in /workspace.
 </browser>"""
+WORKSHOP_DESKTOP_PROMPT = """<desktop>
+You also have a small desktop in your workshop (a 1024x768 screen with a window manager). Use the `desktop` tool to screenshot it and click, type or scroll. To open a browser window, launch `/workspace/.desktop/browser <url>`. For web pages, prefer the `browser` tool: reading text beats looking at pixels. The desktop is for things a browser can't do.
+</desktop>"""
 
 # A worker's prompt (spec 7.2): short and about the task. It never speaks in
 # Discord; its last reply is a report the resident reads and passes on.
@@ -498,9 +501,18 @@ WORKSHOP_BROWSER_DIR = "/workspace/.browser"
 WORKSHOP_BROWSER_TIMEOUT_S = 120          # one action, including a cold browser start
 WORKSHOP_BROWSER_SETUP_TIMEOUT_S = 900    # pip + Chromium + apt deps on a small host
 WORKSHOP_URL_GRANT_SECONDS = 3600         # a host from a person's link, remembered for an hour
+WORKSHOP_SCREENSHOTS_PER_TURN = 6          # image blocks are expensive; snapshots are free-ish
 WORKSHOP_BROWSER_SNAPSHOT_CHARS = 6000    # DOM text returned by a snapshot
 WORKSHOP_BROWSER_SCREENSHOT_MAX_BYTES = 2 * 1024 * 1024
 WORKSHOP_BROWSER_SCREENSHOT_SIZE = (1024, 768)   # keep vision tokens sane
+
+# Pixel desktop (the 'desktop' setting): a minimal X display, not a full DE.
+WORKSHOP_DESKTOP_DIR = "/workspace/.desktop"
+WORKSHOP_DESKTOP_DISPLAY = ":99"
+WORKSHOP_DESKTOP_SETUP_TIMEOUT_S = 900
+WORKSHOP_DESKTOP_ACTION_TIMEOUT_S = 60
+WORKSHOP_DESKTOP_SCREENSHOT_MAX_BYTES = 2 * 1024 * 1024
+WORKSHOP_DESKTOP_SCREEN = (1024, 768)
 
 # Egress (spec 5.6): exact host names, CONNECT to port 443 only
 WORKSHOP_DOWNLOAD_PRESET = (

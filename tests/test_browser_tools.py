@@ -34,8 +34,8 @@ def test_desktop_config_parses_and_validates():
 def test_desktop_enabled_needs_the_setting():
     assert not desktop_enabled(make_config())
     assert desktop_enabled(make_config(desktop="browser"))
-    # Pixel desktop is phase 2; the setting isn't accepted yet.
-    assert any("workshop.desktop" in e for e in make_config(desktop="desktop")._validate_workshop())
+    assert desktop_enabled(make_config(desktop="desktop"))
+    assert any("workshop.desktop" in e for e in make_config(desktop="hovercraft")._validate_workshop())
 
 
 def test_browser_tool_schema_is_plain_json():

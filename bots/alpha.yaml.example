@@ -101,6 +101,9 @@ api:
   # OPENAI_UTILITY_MODEL from .env).
   # background_model: "gpt-4o-mini"   # episode distillation, watch checks
   # worker_model: "gpt-4.1-mini"       # workshop helpers (delegate)
+  # Desktop screenshots are sent as image blocks; set false for a text-only
+  # endpoint (the desktop's click/type/launch actions still work).
+  vision: true
   max_tokens: 16000
 
   # Context management
@@ -131,9 +134,12 @@ workshop:
   operators: []                # who approves network requests; default: the app's owner
   allowlist: []                # extra hosts every scope may download from
   open_internet: []            # scope ids allowed any public host (still port 443 only)
-  # Optional browser in the sandbox: off | browser. The first browser action
-  # installs Chromium into that scope's /workspace (a few minutes on an RPi4).
-  # Links a person posted can be opened directly; other hosts need approval.
+  # Optional desktop layer: off | browser | desktop.
+  #   browser - headless Chromium (DOM snapshots + screenshots)
+  #   desktop - that plus a small X display the bot can click at (Xvfb + Openbox)
+  # First use installs Chromium / the X tools into that scope (a few minutes
+  # on an RPi4). Links a person posted can be opened directly; other hosts need
+  # approval. Screenshots need a vision model; set api.vision: false if not.
   desktop: off
 
 # Unified attachment system (images, documents, spreadsheets, code files)

@@ -109,6 +109,9 @@ class APIConfig:
     context_messages: int = 30  # Messages to remember (rolling window)
     context_tokens: int = 80000  # Session token threshold: episodize + reseed past this (from response.usage)
     web_search: WebSearchConfig = field(default_factory=WebSearchConfig)
+    # Screen tools send PNGs as image blocks. Turn this off for a text-only
+    # endpoint: the desktop's other actions still work, screenshots don't.
+    vision: bool = True
 
 
 @dataclass
@@ -141,9 +144,9 @@ class AttachmentsConfig:
 
 # "host" arrives with Host mode (0.14.2)
 WORKSHOP_SETTINGS = ("container", "off")
-# The desktop layer sits on top of the shell workshop. 'desktop' (pixel-level
-# control) is reserved for phase 2 and isn't accepted yet.
-WORKSHOP_DESKTOP_SETTINGS = ("off", "browser")
+# The desktop layer sits on top of the shell workshop: browser = DOM-driven
+# Chromium, desktop = that plus a minimal X display the bot can click at.
+WORKSHOP_DESKTOP_SETTINGS = ("off", "browser", "desktop")
 # A bot whose workshop can't start exits with this (core/workshop/gate.py);
 # the supervisor holds it as blocked instead of crash-restarting. Here because
 # core.config is the one module the supervisor shares with the bot.
@@ -426,6 +429,7 @@ class BotConfig:
             context_messages=context_messages,
             context_tokens=context_tokens,
             web_search=web_search,
+            vision=bool(api_data.get("vision", True)),
         )
 
         # OPENAI_MODEL (.env) overrides the yaml model, so a single API

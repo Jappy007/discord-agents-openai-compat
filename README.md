@@ -128,6 +128,13 @@ ends its turn with:
   `/workspace` between turns. Sites a person linked in the conversation can be
   opened directly; other hosts still go through `request_network_access`.
   First use installs Chromium into that scope (a few minutes on an RPi4).
+- **Desktop (opt-in)** — `workshop.desktop: desktop` adds a minimal X display
+  (Xvfb + Openbox, 1024×768) the bot can see and control: screenshots, clicks,
+  typing, keys, scrolling and app launches. No GNOME/KDE — the point is to fit
+  on an RPi4. The browser tool stays the cheap path for web pages; the desktop
+  is for what a browser can't do. Screenshots need a vision-capable endpoint
+  (`api.vision: false` disables them; the other actions still work). VNC binds
+  inside the sandbox only.
 
 ### Capabilities
 
@@ -324,6 +331,7 @@ api:
   model: ""                     # Empty = use OPENAI_MODEL from .env
   background_model: ""          # Optional: episodes, watch checks
   worker_model: ""              # Optional: delegated workshop helpers
+  vision: true                  # false = no screenshots from the desktop tool
   context_messages: 30          # Rolling window of Discord messages
   context_tokens: 80000         # Session threshold: episodize + reseed past this
   web_search:
@@ -336,7 +344,7 @@ workshop:
   enabled: true                 # false = no sandbox execution anywhere
   default_setting: "container"  # container | off, per bot
   scopes: {}                    # per-ID overrides (server, channel, thread, DM)
-  desktop: "off"                # off | browser (headless Chromium in the sandbox)
+  desktop: "off"                # off | browser | desktop (headless browser / pixel desktop)
 
 skills:
   default_skills: []            # preload a frequently used guide into context
