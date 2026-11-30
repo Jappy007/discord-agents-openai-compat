@@ -49,12 +49,13 @@ from .workshop.panel import Panel
 from .workshop.workers import Workers, copy_to_inbox
 from .internal_constants import (
     TOOL_STUB_KEEP_TURNS, PRIME_CONTEXT_TEMPLATE, format_size, model_max_output,
-    RECENT_MAP_MIN, WORKSHOP_DM_LINE, WORKSHOP_PROMPT, WORKSHOP_SHELF_LINE,
-    WORKSHOP_TURN_WALL_CLOCK_SECONDS,
+    RECENT_MAP_MIN, WORKSHOP_BROWSER_PROMPT, WORKSHOP_DM_LINE, WORKSHOP_PROMPT,
+    WORKSHOP_SHELF_LINE, WORKSHOP_TURN_WALL_CLOCK_SECONDS,
 )
 from tools.discord_tools import DiscordToolExecutor, get_discord_tools
 from tools.skills_tool import run_request_skill, SKILL_READ_TOOL, SKILL_REQUEST_TOOL
 from tools.bash_tool import BASH_TOOL, run_bash
+from tools.browser_tools import BROWSER_TOOL, desktop_enabled, run_browser
 from tools.editor_tool import EDITOR_NAME, EDITOR_SCHEMA, run_editor
 from tools.network_access_tool import NETWORK_ACCESS_TOOL, run_request_network_access
 from tools.delegate_tool import DELEGATE_TOOL
@@ -1160,6 +1161,10 @@ class ReactiveEngine:
                           "input_schema": EDITOR_SCHEMA})
             tools.append(NETWORK_ACCESS_TOOL)
             tools.append(DELEGATE_TOOL)
+            if desktop_enabled(self.config):
+                tools.append(BROWSER_TOOL)
+                if system_blocks:
+                    system_blocks[0]["text"] += "\n\n" + WORKSHOP_BROWSER_PROMPT
 
         if self.discord_tool_executor:
             tools.extend(get_discord_tools())
@@ -1421,6 +1426,38 @@ class ReactiveEngine:
                                           channel_id=channel_id, parent_id=parent_id,
                                           is_thread=is_thread)))
 
+            elif block.name == "browser":
+                note("workshop", "browser", (block.input.get("action") or "?"))
+                if self.workshop is None:
+                    tool_results.append(self._workshop_tool(
+                        block, lambda: "The workshop isn't available here."))
+                else:
+                    try:
+                        from tools.client_web_tools import (allowed_urls_from_messages,
+                                                            urls_in_text)
+                        mentioned = allowed_urls_from_messages(
+                            getattr(conversation_state, "messages", []))
+                        mentioned |= urls_in_text(getattr(message, "content", "") or "")
+                        browser_result = await run_browser(
+                            self.workshop, block.input, server_id=server_id,
+                            channel_id=channel_id, parent_id=parent_id,
+                            is_thread=is_thread, user_urls=mentioned)
+                        if isinstance(browser_result, dict) and browser_result.get("file_data"):
+                            tr, _ = await self._build_attachment_tool_result(
+                                browser_result, block.id, conversation_state,
+                                message=message, server_id=server_id, channel_id=channel_id)
+                            tool_results.append(tr)
+                        else:
+                            tool_results.append({"type": "tool_result",
+                                                 "tool_use_id": block.id,
+                                                 "content": browser_result})
+                    except Exception as e:
+                        logger.error(f"browser failed unexpectedly: {e!r}", exc_info=True)
+                        tool_results.append({
+                            "type": "tool_result", "tool_use_id": block.id,
+                            "content": (f"browser hit an unexpected error "
+                                        f"({type(e).__name__}: {e})."), "is_error": True})
+
             elif block.name == "delegate":
                 note("workshop", "delegate", (block.input.get("task") or "")[:120])
                 tool_results.append(await self._workshop_tool(block, lambda: (
@@ -1613,7 +1650,7 @@ class ReactiveEngine:
         loop_iteration = 0
         started = time.monotonic()
         workshop_turn = any(
-            (t.get("name") or t.get("type")) == "bash"
+            (t.get("name") or t.get("type")) in ("bash", "browser")
             for t in (api_params.get("tools") or []))
         cap = WORKSHOP_TOOL_LOOP_ITERATIONS if workshop_turn else MAX_TOOL_LOOP_ITERATIONS
         # web_fetch provenance (0.15.0): URLs from user turns (never tool

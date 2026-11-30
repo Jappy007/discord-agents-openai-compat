@@ -141,6 +141,9 @@ class AttachmentsConfig:
 
 # "host" arrives with Host mode (0.14.2)
 WORKSHOP_SETTINGS = ("container", "off")
+# The desktop layer sits on top of the shell workshop. 'desktop' (pixel-level
+# control) is reserved for phase 2 and isn't accepted yet.
+WORKSHOP_DESKTOP_SETTINGS = ("off", "browser")
 # A bot whose workshop can't start exits with this (core/workshop/gate.py);
 # the supervisor holds it as blocked instead of crash-restarting. Here because
 # core.config is the one module the supervisor shares with the bot.
@@ -161,6 +164,8 @@ class WorkshopConfig:
     operators: List[str] = field(default_factory=list)      # user ids; default: the app owner
     allowlist: List[str] = field(default_factory=list)      # hosts added to every scope's preset
     open_internet: List[str] = field(default_factory=list)  # scope ids allowed any public host (443 only)
+    # off | browser | desktop - needs the shell workshop on in this scope too
+    desktop: str = "off"
 
 
 @dataclass
@@ -465,6 +470,11 @@ class BotConfig:
                 return "container" if value else "off"
             return str(value).lower()
 
+        def desktop_setting(value) -> str:
+            if isinstance(value, bool):
+                return "browser" if value else "off"
+            return str(value).lower()
+
         workshop_data = data.get("workshop") or {}
         workshop = WorkshopConfig(
             enabled=bool(workshop_data.get("enabled", True)),
@@ -473,6 +483,7 @@ class BotConfig:
             operators=[str(v) for v in (workshop_data.get("operators") or [])],
             allowlist=[str(h).lower().rstrip(".") for h in (workshop_data.get("allowlist") or [])],
             open_internet=[str(v) for v in (workshop_data.get("open_internet") or [])],
+            desktop=desktop_setting(workshop_data.get("desktop", "off")),
         )
 
         # Parse minecraft config
@@ -610,6 +621,9 @@ class BotConfig:
 
         if (e := setting_error("workshop.default_setting", w.default_setting)):
             errors.append(e)
+        if w.desktop not in WORKSHOP_DESKTOP_SETTINGS:
+            errors.append(f"workshop.desktop must be one of {list(WORKSHOP_DESKTOP_SETTINGS)}, "
+                          f"got '{w.desktop}'")
         for scope_id, value in w.scopes.items():
             if not _DISCORD_ID.match(scope_id):
                 errors.append(f"workshop.scopes: '{scope_id}' is not a Discord id")

@@ -11,6 +11,7 @@ import hmac
 import logging
 import os
 import pathlib
+import platform
 import posixpath
 import secrets
 import shutil
@@ -32,6 +33,7 @@ from core.internal_constants import (
     WORKSHOP_RUNNING_SANDBOXES,
     WORKSHOP_SHELL_JOB_MAX_SECONDS,
     WORKSHOP_TOOL_OUTPUT_CHARS,
+    WORKSHOP_URL_GRANT_SECONDS,
 )
 from core.workshop.backend import ExecutorBackend, FileTooLarge, JobOutcome, SandboxSpec, SandboxUnavailable
 from core.workshop.jobs import DONE, FAILED, JobRecord, JobStore
@@ -43,16 +45,35 @@ from core.workshop.state import WorkshopState
 logger = logging.getLogger(__name__)
 
 PROXY_HOST = "host.microsandbox.internal"
-# Runs once into the template every scope restores from (Phase 0 V2: ~70 s).
-# apt goes over https: a CONNECT-only proxy can't carry apt's plain-HTTP requests.
-PROVISION_SCRIPT = r"""
+
+
+def guest_arch() -> str:
+    """Node's tarball suffix for this machine. Both sandbox backends run a
+    same-architecture guest (libkrun doesn't emulate, and a container shares
+    the host kernel), so the host's architecture is the guest's. Returning an
+    unknown value verbatim makes provisioning fail loudly rather than quietly
+    installing a binary that can't run."""
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "x64"
+    if machine in ("aarch64", "arm64"):
+        return "arm64"
+    return machine
+
+
+def provision_script(arch: str) -> str:
+    """The template's one-time setup. `arch` is baked in so the template
+    fingerprint differs between an x64 host and an arm64 one (RPi4): a
+    snapshot made on one must never be restored on the other."""
+    return rf"""
 set -e
 sed -i 's|http://|https://|g' /etc/apt/sources.list.d/debian.sources
 apt-get update -q >/dev/null
 apt-get install -y -q --no-install-recommends git ffmpeg ripgrep build-essential curl xz-utils ca-certificates >/dev/null
 cd /tmp
 curl -fsSO https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt
-F=$(grep -o 'node-v[0-9.]*-linux-x64.tar.xz' SHASUMS256.txt | head -1)
+F=$(grep -o 'node-v[0-9.]*-linux-{arch}.tar.xz' SHASUMS256.txt | head -1)
+if [ -z "$F" ]; then echo "no Node 24 tarball for {arch}" >&2; exit 1; fi
 curl -fsSLO https://nodejs.org/dist/latest-v24.x/$F
 grep " $F\$" SHASUMS256.txt | sha256sum -c - >/dev/null
 tar -xJf $F -C /usr/local --strip-components=1
@@ -62,6 +83,12 @@ pip install -q --no-cache-dir --disable-pip-version-check --root-user-action=ign
 apt-get clean && rm -rf /var/lib/apt/lists/*
 mkdir -p /workspace /skills
 """
+
+
+# Runs once into the template every scope restores from (Phase 0 V2: ~70 s).
+# apt goes over https: a CONNECT-only proxy can't carry apt's plain-HTTP requests.
+NODE_ARCH = guest_arch()
+PROVISION_SCRIPT = provision_script(NODE_ARCH)
 _SECRET_NAMES = (".env", "id_rsa", "id_ed25519")
 SKILLS_MARKER = "/skills/.da-fingerprint"   # which skills/ version this sandbox holds
 TEMPLATE_RETRY_SECONDS = 300
@@ -174,6 +201,9 @@ class Workshop:
         self._template_tried = 0.0                  # monotonic time of the last build attempt
         self._skills_seen: Dict[str, str] = {}      # sandbox -> skills fingerprint it holds
         self._one_shot: Optional[tuple] = None
+        # Short-lived host grants for links a person actually posted. Never a
+        # way around the proxy: it still checks public IPs, port 443 and SNI.
+        self._url_grants: Dict[str, Dict[str, float]] = {}
         # Jobs from before this start, per scope: their env carries a retired
         # credential, which keeps working only while one of them runs
         self._carried: Dict[str, set] = {}
@@ -219,7 +249,28 @@ class Workshop:
             if scope_key is None:
                 return None
         allow, open_internet = self.allowed(scope_key)
-        return EgressGrant(scope_key, allow, open_internet=open_internet)
+        return EgressGrant(scope_key, allow | self._live_grants(scope_key),
+                           open_internet=open_internet)
+
+    def grant_hosts(self, scope_key: str, hosts) -> None:
+        """Let this scope reach an exact host for a while, without an operator
+        approval. Callers must have checked that a person mentioned the URL."""
+        now = time.monotonic()
+        bucket = self._url_grants.setdefault(scope_key, {})
+        for host in hosts or ():
+            h = str(host).strip().lower().rstrip(".")
+            if h and "." in h:
+                bucket[h] = now + WORKSHOP_URL_GRANT_SECONDS
+
+    def _live_grants(self, scope_key: str) -> frozenset:
+        bucket = self._url_grants.get(scope_key)
+        if not bucket:
+            return frozenset()
+        now = time.monotonic()
+        for host, expiry in list(bucket.items()):
+            if expiry <= now:
+                bucket.pop(host, None)
+        return frozenset(bucket)
 
     def allowed(self, scope_key: str):
         """(exact hosts this scope may reach, whether it is open-internet)."""

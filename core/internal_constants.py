@@ -411,6 +411,9 @@ Something that runs over days can be a project: a note at {projects}/<name>.md t
 WORKSHOP_SHELF_LINE = (" The repository is your shelf: what the server should keep, where people can"
                        " find it without you, goes there with save_output.")
 WORKSHOP_DM_LINE = " This one belongs to this DM alone."
+WORKSHOP_BROWSER_PROMPT = """<browser>
+You can use a real browser in your workshop with the `browser` tool. `snapshot` reads the page as text and is cheap; `screenshot` shows pixels and costs more, so use it when layout matters. `open`, `click`, `type`, `press` and `back` act on the page. It keeps your logins between turns. Downloads and files stay in /workspace.
+</browser>"""
 
 # A worker's prompt (spec 7.2): short and about the task. It never speaks in
 # Discord; its last reply is a report the resident reads and passes on.
@@ -489,10 +492,23 @@ WORKER_COMMAND_CEILING_SECONDS = 20 * 60   # a worker waits longer on a command 
 WORKER_REPORT_CHARS = 6000                 # what the completion note carries
 WORKSHOP_PENDING_APPROVALS_PER_SCOPE = 5
 
+# Browser (the 'browser' desktop setting): a headless Chromium driven inside
+# the scope's sandbox. Its profile lives on /workspace so logins survive turns.
+WORKSHOP_BROWSER_DIR = "/workspace/.browser"
+WORKSHOP_BROWSER_TIMEOUT_S = 120          # one action, including a cold browser start
+WORKSHOP_BROWSER_SETUP_TIMEOUT_S = 900    # pip + Chromium + apt deps on a small host
+WORKSHOP_URL_GRANT_SECONDS = 3600         # a host from a person's link, remembered for an hour
+WORKSHOP_BROWSER_SNAPSHOT_CHARS = 6000    # DOM text returned by a snapshot
+WORKSHOP_BROWSER_SCREENSHOT_MAX_BYTES = 2 * 1024 * 1024
+WORKSHOP_BROWSER_SCREENSHOT_SIZE = (1024, 768)   # keep vision tokens sane
+
 # Egress (spec 5.6): exact host names, CONNECT to port 443 only
 WORKSHOP_DOWNLOAD_PRESET = (
     "pypi.org", "files.pythonhosted.org", "codeload.github.com",
     "objects.githubusercontent.com", "deb.debian.org", "security.debian.org",
+    # Playwright's own CDN and, on arm64, Chrome for Testing's bucket. Both are
+    # package sources, like pypi: no operator approval to install the browser.
+    "cdn.playwright.dev", "playwright.azureedge.net", "storage.googleapis.com",
 )
 # Template provisioning only (one-shot credential, never a scope's)
 WORKSHOP_PROVISIONING_ALLOWLIST = (

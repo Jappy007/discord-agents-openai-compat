@@ -122,6 +122,12 @@ ends its turn with:
   `send_message` attachment, and attachments sent to the bot are copied into
   `/workspace/inbox`. The dashboard's Workshop tab shows scope status, disk
   use, pending approvals, jobs, and helper transcripts.
+- **Browser (opt-in)** — with `workshop.desktop: browser` the bot gets a real
+  headless Chromium inside the same sandbox. It reads pages as cheap DOM text
+  snapshots, takes screenshots when layout matters, and keeps logins in
+  `/workspace` between turns. Sites a person linked in the conversation can be
+  opened directly; other hosts still go through `request_network_access`.
+  First use installs Chromium into that scope (a few minutes on an RPi4).
 
 ### Capabilities
 
@@ -330,6 +336,7 @@ workshop:
   enabled: true                 # false = no sandbox execution anywhere
   default_setting: "container"  # container | off, per bot
   scopes: {}                    # per-ID overrides (server, channel, thread, DM)
+  desktop: "off"                # off | browser (headless Chromium in the sandbox)
 
 skills:
   default_skills: []            # preload a frequently used guide into context

@@ -131,6 +131,10 @@ workshop:
   operators: []                # who approves network requests; default: the app's owner
   allowlist: []                # extra hosts every scope may download from
   open_internet: []            # scope ids allowed any public host (still port 443 only)
+  # Optional browser in the sandbox: off | browser. The first browser action
+  # installs Chromium into that scope's /workspace (a few minutes on an RPi4).
+  # Links a person posted can be opened directly; other hosts need approval.
+  desktop: off
 
 # Unified attachment system (images, documents, spreadsheets, code files)
 attachments:
