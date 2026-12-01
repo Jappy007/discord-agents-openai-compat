@@ -15,14 +15,133 @@ This module translates at the boundary:
 Only client-side function tools are supported; there are no server-side
 tools, thinking or prompt caching.
 """
+import asyncio
 import json
 import logging
+import os
+import random
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
-from openai import AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+)
 
 logger = logging.getLogger(__name__)
+
+# Transient upstream/gateway failures. Note that a 502 from a CDN such as
+# Cloudflare is *not* a client bug - the origin behind it is overloaded or
+# misconfigured - but the request itself is safe to send again.
+RETRYABLE_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Retry budget for a single model request.
+
+    ``max_retries`` counts retries *after* the initial attempt. Delays are
+    taken from the server's ``retry_after`` hint when present (Cloudflare
+    502s carry one), otherwise from exponential backoff with jitter.
+    """
+
+    max_retries: int = 1
+    base_delay: float = 1.0
+    max_delay: float = 60.0
+
+    @classmethod
+    def from_env(cls) -> "RetryPolicy":
+        return cls(
+            max_retries=_env_int("OPENAI_MAX_RETRIES", cls.max_retries),
+            base_delay=_env_float("OPENAI_RETRY_BASE_DELAY_SECONDS", cls.base_delay),
+            max_delay=_env_float("OPENAI_MAX_RETRY_DELAY_SECONDS", cls.max_delay),
+        )
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %s", name, raw, default)
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %s", name, raw, default)
+        return default
+
+
+def is_retryable_api_error(exc: Exception) -> bool:
+    """Whether an SDK error is a transient failure worth retrying."""
+    if isinstance(exc, (APIConnectionError, APITimeoutError)):
+        return True
+    return isinstance(exc, APIStatusError) and exc.status_code in RETRYABLE_STATUSES
+
+
+def summarize_api_error(exc: Exception) -> str:
+    """Short one-line description of an SDK error (no multi-KB JSON body)."""
+    status = getattr(exc, "status_code", None)
+    body = getattr(exc, "body", None)
+    detail = body if isinstance(body, dict) else {}
+    parts = [f"HTTP {status}" if status is not None else type(exc).__name__]
+    for key in ("error_name", "code"):
+        if detail.get(key):
+            parts.append(str(detail[key]))
+            break
+    if detail.get("ray_id"):
+        parts.append(f"ray {detail['ray_id']}")
+    return ", ".join(parts)
+
+
+def _retry_delay(exc: Exception, attempt: int, policy: RetryPolicy) -> float:
+    """Honor a server-side retry hint; fall back to jittered backoff."""
+    body = getattr(exc, "body", None)
+    hint = body.get("retry_after") if isinstance(body, dict) else None
+    if hint is None:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            hint = headers.get("retry-after")
+    try:
+        hint = float(hint) if hint is not None else None
+    except (TypeError, ValueError):
+        hint = None
+    if hint is not None and hint > 0:
+        return min(hint, policy.max_delay)
+    delay = policy.base_delay * (2 ** attempt)
+    return min(delay * (0.5 + random.random() * 0.5), policy.max_delay)
+
+
+async def _create_completion(client: AsyncOpenAI, policy: RetryPolicy, request: dict):
+    """Send one chat completion, retrying only transient failures.
+
+    Retrying here - rather than around the whole tool loop - means tool calls
+    already executed in earlier loop iterations are never run a second time.
+    """
+    for attempt in range(policy.max_retries + 1):
+        try:
+            return await client.chat.completions.create(**request)
+        except (APIStatusError, APIConnectionError, APITimeoutError) as exc:
+            if not is_retryable_api_error(exc) or attempt >= policy.max_retries:
+                raise
+            delay = _retry_delay(exc, attempt, policy)
+            logger.warning(
+                "Model request failed (%s) on attempt %d/%d; retrying in %.1fs",
+                summarize_api_error(exc), attempt + 1, policy.max_retries + 1, delay,
+            )
+            await asyncio.sleep(delay)
 
 
 # ---------------------------------------------------------------------------
@@ -228,9 +347,10 @@ class _FinalMessageStream:
     Not a real token stream - it issues one request and returns the full
     response, which is all the call sites consume."""
 
-    def __init__(self, client: AsyncOpenAI, request: dict):
+    def __init__(self, client: AsyncOpenAI, request: dict, policy: RetryPolicy):
         self._client = client
         self._request = request
+        self._policy = policy
 
     async def __aenter__(self):
         return self
@@ -239,17 +359,19 @@ class _FinalMessageStream:
         return False
 
     async def get_final_message(self):
-        completion = await self._client.chat.completions.create(**self._request)
+        completion = await _create_completion(self._client, self._policy, self._request)
         return openai_response_to_internal(completion)
 
 
 class _MessagesNamespace:
     """Backs both `client.messages` and `client.beta.messages`."""
 
-    def __init__(self, client: AsyncOpenAI, default_model: Optional[str], max_output_tokens: Optional[int]):
+    def __init__(self, client: AsyncOpenAI, default_model: Optional[str],
+                 max_output_tokens: Optional[int], policy: RetryPolicy):
         self._client = client
         self._default_model = default_model
         self._max_output_tokens = max_output_tokens
+        self._policy = policy
 
     def _build_request(self, **api_params) -> dict:
         model = api_params.get("model") or self._default_model
@@ -278,10 +400,11 @@ class _MessagesNamespace:
         return request
 
     def stream(self, **api_params):
-        return _FinalMessageStream(self._client, self._build_request(**api_params))
+        return _FinalMessageStream(self._client, self._build_request(**api_params), self._policy)
 
     async def create(self, **api_params):
-        completion = await self._client.chat.completions.create(**self._build_request(**api_params))
+        completion = await _create_completion(
+            self._client, self._policy, self._build_request(**api_params))
         return openai_response_to_internal(completion)
 
 
@@ -297,6 +420,12 @@ class OpenAICompatibleClient:
     def __init__(self, api_key: Optional[str], base_url: str,
                  default_model: Optional[str] = None,
                  max_output_tokens: Optional[int] = None):
-        self._client = AsyncOpenAI(api_key=api_key or "not-needed", base_url=base_url)
-        self.messages = _MessagesNamespace(self._client, default_model, max_output_tokens)
+        # The SDK's own retries are short (0.5s/1s) and ignore the server's
+        # retry_after hint - useless against a 60s Cloudflare backoff. We own
+        # the retry budget in _create_completion instead.
+        self._client = AsyncOpenAI(
+            api_key=api_key or "not-needed", base_url=base_url, max_retries=0)
+        policy = RetryPolicy.from_env()
+        self.messages = _MessagesNamespace(
+            self._client, default_model, max_output_tokens, policy)
         self.beta = _Beta(self.messages)

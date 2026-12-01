@@ -35,6 +35,10 @@ if TYPE_CHECKING:
     from .conversation_logger import ConversationLogger
     from .user_cache import UserCache
 
+from .llm_providers.openai_compatible import (
+    is_retryable_api_error,
+    summarize_api_error,
+)
 from .memory_tool_executor import MemoryToolExecutor
 from .context_builder import ContextBuilder
 from .mcp_manager import MCPManager
@@ -2222,22 +2226,15 @@ class ReactiveEngine:
                     # Usage recorded later must match the session we measured
                     seed_epoch = conversation_state.seed_epoch if conversation_state else 0
 
-                    try:
-                        result = await self._run_tool_loop(
-                            api_params, message, conversation_state,
-                            fallback_text="I'm not sure how to respond to that.",
-                            volatile_tail=volatile_tail,
-                        )
-                    except Exception as e:
-                        # Must-reply path: one retry covers transient API
-                        # failures (overload, dropped stream) before giving up
-                        logger.warning(f"Tool loop failed for @mention, retrying once: {e}")
-                        await asyncio.sleep(3)
-                        result = await self._run_tool_loop(
-                            api_params, message, conversation_state,
-                            fallback_text="I'm not sure how to respond to that.",
-                            volatile_tail=volatile_tail,
-                        )
+                    # Transient API failures are retried inside the provider,
+                    # on the individual request. Re-running the whole tool loop
+                    # here would replay tool calls that already had side
+                    # effects (message sends, memory writes, workshop jobs).
+                    result = await self._run_tool_loop(
+                        api_params, message, conversation_state,
+                        fallback_text="I'm not sure how to respond to that.",
+                        volatile_tail=volatile_tail,
+                    )
 
             # Reaction-only turn: the model acknowledged with an emoji and
             # the loop discarded any text it wrote afterwards.
@@ -2313,8 +2310,16 @@ class ReactiveEngine:
             )
 
         except Exception as e:
-            logger.error(f"Error calling model API: {e}", exc_info=True)
-            self.conversation_logger.log_error(f"model API error: {str(e)}")
+            # An exhausted retry budget on a transient endpoint failure is an
+            # outage on the provider's side, not a bug here: log it concisely
+            # instead of dumping Cloudflare's multi-KB body with a traceback.
+            if is_retryable_api_error(e):
+                detail = summarize_api_error(e)
+                logger.warning(f"Model endpoint unavailable: {detail}")
+            else:
+                detail = str(e)
+                logger.error(f"Error calling model API: {detail}", exc_info=True)
+            self.conversation_logger.log_error(f"model API error: {detail}")
             self.conversation_logger.log_separator()
             await message.channel.send(
                 f"{message.author.mention} Sorry, I encountered an error processing your request."
@@ -3006,8 +3011,20 @@ class ReactiveEngine:
                 logger.info(f"Periodic response sent in channel {channel_id} ({len(result.response_text)} chars)")
 
             except Exception as e:
-                logger.error(f"Error calling model for periodic check: {e}", exc_info=True)
-                self.conversation_logger.log_error(f"Periodic check error: {str(e)}")
+                if is_retryable_api_error(e):
+                    # The provider already retried with backoff. This scan is
+                    # simply skipped; the next periodic check tries again.
+                    detail = summarize_api_error(e)
+                    logger.warning(
+                        f"Model endpoint unavailable in channel {channel_id}: "
+                        f"{detail} - skipping this scan")
+                else:
+                    detail = str(e)
+                    logger.error(
+                        f"Error calling model for periodic check: {detail}",
+                        exc_info=True)
+                self.conversation_logger.log_error(
+                    f"Periodic check error: {detail}")
                 self.conversation_logger.log_separator()
             finally:
                 typing_task.cancel()
