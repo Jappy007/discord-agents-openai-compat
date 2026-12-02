@@ -33,12 +33,18 @@ either through `OPENAI_MODEL` or `api.model` in the bot YAML.
 
 Transient responses (429, 408, 409, 500, 502, 503, 504, timeouts and connection
 errors) are retried at the `/chat/completions` request boundary, up to
-`OPENAI_MAX_RETRIES` times after the first attempt, with a fixed
-`OPENAI_RETRY_COOLDOWN_SECONDS` pause between attempts. If the provider supplies
-a longer `retry_after` - Cloudflare 502s include one in the JSON body - that
-longer wait is used. Failed requests are generally not billed, so retrying a
-502 is cheap. The SDK's built-in retries are disabled because their sub-second
-backoff ignores the cooldown and just hammers an overloaded origin.
+`OPENAI_MAX_RETRIES` times after the first attempt. Setting
+`OPENAI_RETRY_COOLDOWN_SECONDS` gives a fixed pause that overrides any
+provider hint; when it is unset, the provider's `retry_after` is used (Cloudflare
+502s include one in the JSON body), falling back to 60s. Failed requests are
+generally not billed, so retrying a 502 is cheap. The SDK's built-in retries are
+disabled because their sub-second backoff ignores the cooldown and just hammers
+an overloaded origin.
+
+The effective policy is logged on startup as `Model retry policy: N retries,
+cooldown ...`, and each retry logs `retry i/N`. If an edit to `.env` is not
+reflected, restart the bot (not just the provider call) - the supervisor's
+environment is overridden by `.env` on each bot spawn.
 
 Retrying only the model request (never the surrounding tool loop) means tool
 calls with side effects are not executed twice. Once the retry budget is

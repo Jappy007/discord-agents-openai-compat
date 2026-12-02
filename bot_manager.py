@@ -75,7 +75,11 @@ class BotManager:
         logger = logging.getLogger(__name__)
         logger.info(f"Initializing bot '{self.bot_id}'...")
 
-        load_dotenv()
+        # Bot subprocesses inherit the supervisor's environment, which may
+        # still hold old values from when the daemon started. The managed
+        # .env is authoritative - overriding here makes a bot restart pick
+        # up edited settings (e.g. retry counts) without a daemon restart.
+        load_dotenv(override=True)
 
         # Locate config file (prefer .yaml, fall back to .yaml.example)
         config_path = Path(f"bots/{self.bot_id}.yaml")

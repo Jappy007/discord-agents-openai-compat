@@ -36,26 +36,29 @@ logger = logging.getLogger(__name__)
 # Cloudflare is *not* a client bug - the origin behind it is overloaded or
 # misconfigured - but the request itself is safe to send again.
 RETRYABLE_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
+DEFAULT_COOLDOWN_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
 class RetryPolicy:
     """Retry budget for a single model request.
 
-    ``max_retries`` counts retries *after* the initial attempt; ``cooldown``
-    is the fixed pause before each retry, in seconds. A server-supplied
-    ``retry_after`` (Cloudflare 502s carry one) is treated as a minimum: if
-    it asks for longer than the configured cooldown, that longer wait wins.
+    ``max_retries`` counts retries *after* the initial attempt. An explicit
+    ``cooldown`` (from OPENAI_RETRY_COOLDOWN_SECONDS) always wins; when it is
+    None the server's ``retry_after`` is used, falling back to 60s.
     """
 
     max_retries: int = 2
-    cooldown: float = 60.0
+    cooldown: Optional[float] = None
 
     @classmethod
     def from_env(cls) -> "RetryPolicy":
+        raw = os.getenv("OPENAI_RETRY_COOLDOWN_SECONDS")
         return cls(
             max_retries=_env_int("OPENAI_MAX_RETRIES", cls.max_retries),
-            cooldown=_env_float("OPENAI_RETRY_COOLDOWN_SECONDS", cls.cooldown),
+            cooldown=(_env_float("OPENAI_RETRY_COOLDOWN_SECONDS",
+                                 DEFAULT_COOLDOWN_SECONDS)
+                      if raw is not None else None),
         )
 
 
@@ -104,7 +107,9 @@ def summarize_api_error(exc: Exception) -> str:
 
 
 def _retry_delay(exc: Exception, policy: RetryPolicy) -> float:
-    """Configured cooldown, extended if the server asks for a longer wait."""
+    """Env cooldown wins; otherwise honor the server hint, else the default."""
+    if policy.cooldown is not None:
+        return policy.cooldown
     body = getattr(exc, "body", None)
     hint = body.get("retry_after") if isinstance(body, dict) else None
     if hint is None:
@@ -117,8 +122,8 @@ def _retry_delay(exc: Exception, policy: RetryPolicy) -> float:
     except (TypeError, ValueError):
         hint = None
     if hint is not None and hint > 0:
-        return max(policy.cooldown, hint)
-    return policy.cooldown
+        return hint
+    return DEFAULT_COOLDOWN_SECONDS
 
 
 async def _create_completion(client: AsyncOpenAI, policy: RetryPolicy, request: dict):
@@ -135,8 +140,8 @@ async def _create_completion(client: AsyncOpenAI, policy: RetryPolicy, request: 
                 raise
             delay = _retry_delay(exc, policy)
             logger.warning(
-                "Model request failed (%s) on attempt %d/%d; retrying in %.1fs",
-                summarize_api_error(exc), attempt + 1, policy.max_retries + 1, delay,
+                "Model request failed (%s); retry %d/%d in %.1fs",
+                summarize_api_error(exc), attempt + 1, policy.max_retries, delay,
             )
             await asyncio.sleep(delay)
 
@@ -423,6 +428,13 @@ class OpenAICompatibleClient:
         self._client = AsyncOpenAI(
             api_key=api_key or "not-needed", base_url=base_url, max_retries=0)
         policy = RetryPolicy.from_env()
+        cooldown = (f"{policy.cooldown:.1f}s (env override)"
+                    if policy.cooldown is not None
+                    else "server retry_after / 60s default")
+        logger.info(
+            "Model retry policy: %d retries, cooldown %s",
+            policy.max_retries, cooldown,
+        )
         self.messages = _MessagesNamespace(
             self._client, default_model, max_output_tokens, policy)
         self.beta = _Beta(self.messages)
