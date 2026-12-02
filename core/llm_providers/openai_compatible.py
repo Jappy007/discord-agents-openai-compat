@@ -19,7 +19,6 @@ import asyncio
 import json
 import logging
 import os
-import random
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -43,21 +42,20 @@ RETRYABLE_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
 class RetryPolicy:
     """Retry budget for a single model request.
 
-    ``max_retries`` counts retries *after* the initial attempt. Delays are
-    taken from the server's ``retry_after`` hint when present (Cloudflare
-    502s carry one), otherwise from exponential backoff with jitter.
+    ``max_retries`` counts retries *after* the initial attempt; ``cooldown``
+    is the fixed pause before each retry, in seconds. A server-supplied
+    ``retry_after`` (Cloudflare 502s carry one) is treated as a minimum: if
+    it asks for longer than the configured cooldown, that longer wait wins.
     """
 
-    max_retries: int = 1
-    base_delay: float = 1.0
-    max_delay: float = 60.0
+    max_retries: int = 2
+    cooldown: float = 60.0
 
     @classmethod
     def from_env(cls) -> "RetryPolicy":
         return cls(
             max_retries=_env_int("OPENAI_MAX_RETRIES", cls.max_retries),
-            base_delay=_env_float("OPENAI_RETRY_BASE_DELAY_SECONDS", cls.base_delay),
-            max_delay=_env_float("OPENAI_MAX_RETRY_DELAY_SECONDS", cls.max_delay),
+            cooldown=_env_float("OPENAI_RETRY_COOLDOWN_SECONDS", cls.cooldown),
         )
 
 
@@ -105,8 +103,8 @@ def summarize_api_error(exc: Exception) -> str:
     return ", ".join(parts)
 
 
-def _retry_delay(exc: Exception, attempt: int, policy: RetryPolicy) -> float:
-    """Honor a server-side retry hint; fall back to jittered backoff."""
+def _retry_delay(exc: Exception, policy: RetryPolicy) -> float:
+    """Configured cooldown, extended if the server asks for a longer wait."""
     body = getattr(exc, "body", None)
     hint = body.get("retry_after") if isinstance(body, dict) else None
     if hint is None:
@@ -119,9 +117,8 @@ def _retry_delay(exc: Exception, attempt: int, policy: RetryPolicy) -> float:
     except (TypeError, ValueError):
         hint = None
     if hint is not None and hint > 0:
-        return min(hint, policy.max_delay)
-    delay = policy.base_delay * (2 ** attempt)
-    return min(delay * (0.5 + random.random() * 0.5), policy.max_delay)
+        return max(policy.cooldown, hint)
+    return policy.cooldown
 
 
 async def _create_completion(client: AsyncOpenAI, policy: RetryPolicy, request: dict):
@@ -136,7 +133,7 @@ async def _create_completion(client: AsyncOpenAI, policy: RetryPolicy, request: 
         except (APIStatusError, APIConnectionError, APITimeoutError) as exc:
             if not is_retryable_api_error(exc) or attempt >= policy.max_retries:
                 raise
-            delay = _retry_delay(exc, attempt, policy)
+            delay = _retry_delay(exc, policy)
             logger.warning(
                 "Model request failed (%s) on attempt %d/%d; retrying in %.1fs",
                 summarize_api_error(exc), attempt + 1, policy.max_retries + 1, delay,

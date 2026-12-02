@@ -21,10 +21,9 @@ OPENAI_MODEL=gpt-4o
 OPENAI_MAX_OUTPUT_TOKENS=16384
 # Optional; model for episode distillation and watch evaluation
 OPENAI_UTILITY_MODEL=gpt-4o-mini
-# Optional; retry budget for transient endpoint failures
-OPENAI_MAX_RETRIES=1
-OPENAI_RETRY_BASE_DELAY_SECONDS=1.0
-OPENAI_MAX_RETRY_DELAY_SECONDS=60
+# Optional; retry count and cooldown for transient endpoint failures
+OPENAI_MAX_RETRIES=2
+OPENAI_RETRY_COOLDOWN_SECONDS=60
 ```
 
 `OPENAI_API_KEY` and `OPENAI_BASE_URL` are required. A model must be configured
@@ -34,12 +33,12 @@ either through `OPENAI_MODEL` or `api.model` in the bot YAML.
 
 Transient responses (429, 408, 409, 500, 502, 503, 504, timeouts and connection
 errors) are retried at the `/chat/completions` request boundary, up to
-`OPENAI_MAX_RETRIES` times after the first attempt. If the provider supplies a
-`retry_after` value - Cloudflare 502s include one in the JSON body - that delay
-is used instead of exponential backoff (capped by
-`OPENAI_MAX_RETRY_DELAY_SECONDS`). The SDK's built-in retries are disabled
-because their sub-second backoff ignores this hint and just hammers an
-overloaded origin.
+`OPENAI_MAX_RETRIES` times after the first attempt, with a fixed
+`OPENAI_RETRY_COOLDOWN_SECONDS` pause between attempts. If the provider supplies
+a longer `retry_after` - Cloudflare 502s include one in the JSON body - that
+longer wait is used. Failed requests are generally not billed, so retrying a
+502 is cheap. The SDK's built-in retries are disabled because their sub-second
+backoff ignores the cooldown and just hammers an overloaded origin.
 
 Retrying only the model request (never the surrounding tool loop) means tool
 calls with side effects are not executed twice. Once the retry budget is

@@ -64,15 +64,16 @@ def patch_sleep(monkeypatch):
     return delays
 
 
-async def test_502_honors_server_retry_after(monkeypatch):
+async def test_502_retries_with_configured_cooldown(monkeypatch):
     client = FakeClient([cloudflare_502(), cloudflare_502(), "ok"])
     delays = patch_sleep(monkeypatch)
 
     result = await provider._create_completion(
-        client, provider.RetryPolicy(max_retries=2), {"model": "m"})
+        client, provider.RetryPolicy(max_retries=2, cooldown=30.0), {"model": "m"})
 
     assert result == "ok"
     assert client.chat.completions.calls == 3
+    # Cloudflare asks for 60s, which is longer than the configured 30s.
     assert delays == [60.0, 60.0]
 
 
@@ -82,7 +83,7 @@ async def test_retries_exhausted_reraises_last_error(monkeypatch):
 
     with pytest.raises(InternalServerError):
         await provider._create_completion(
-            client, provider.RetryPolicy(max_retries=2), {"model": "m"})
+            client, provider.RetryPolicy(max_retries=2, cooldown=60.0), {"model": "m"})
 
     assert client.chat.completions.calls == 3
     assert delays == [60.0, 60.0]
@@ -94,52 +95,48 @@ async def test_non_retryable_error_is_not_retried(monkeypatch):
 
     with pytest.raises(AuthenticationError):
         await provider._create_completion(
-            client, provider.RetryPolicy(max_retries=2), {"model": "m"})
+            client, provider.RetryPolicy(max_retries=2, cooldown=60.0), {"model": "m"})
 
     assert client.chat.completions.calls == 1
     assert delays == []
 
 
-async def test_backoff_without_retry_hint_uses_jittered_exponential(monkeypatch):
+async def test_fixed_cooldown_without_server_hint(monkeypatch):
     client = FakeClient([make_error(503), make_error(503), "ok"])
     delays = patch_sleep(monkeypatch)
-    monkeypatch.setattr(provider.random, "random", lambda: 0.5)  # 0.75 factor
 
     result = await provider._create_completion(
-        client,
-        provider.RetryPolicy(max_retries=2, base_delay=1.0, max_delay=60.0),
-        {"model": "m"},
-    )
+        client, provider.RetryPolicy(max_retries=2, cooldown=10.0), {"model": "m"})
 
     assert result == "ok"
-    assert delays == [0.75, 1.5]
+    assert delays == [10.0, 10.0]
 
 
-async def test_retry_after_is_capped_by_policy(monkeypatch):
+async def test_configured_cooldown_can_exceed_server_hint(monkeypatch):
     client = FakeClient([cloudflare_502(), "ok"])
     delays = patch_sleep(monkeypatch)
 
     await provider._create_completion(
-        client, provider.RetryPolicy(max_retries=1, max_delay=10.0), {"model": "m"})
+        client, provider.RetryPolicy(max_retries=1, cooldown=90.0), {"model": "m"})
 
-    assert delays == [10.0]
+    # The env setting wins when it asks for a longer wait than retry_after.
+    assert delays == [90.0]
 
 
 def test_retry_policy_from_env(monkeypatch):
     monkeypatch.setenv("OPENAI_MAX_RETRIES", "4")
-    monkeypatch.setenv("OPENAI_RETRY_BASE_DELAY_SECONDS", "2.5")
-    monkeypatch.setenv("OPENAI_MAX_RETRY_DELAY_SECONDS", "90")
+    monkeypatch.setenv("OPENAI_RETRY_COOLDOWN_SECONDS", "15")
 
-    assert provider.RetryPolicy.from_env() == provider.RetryPolicy(4, 2.5, 90.0)
+    assert provider.RetryPolicy.from_env() == provider.RetryPolicy(4, 15.0)
 
 
 def test_invalid_env_values_fall_back_to_defaults(monkeypatch):
     monkeypatch.setenv("OPENAI_MAX_RETRIES", "oops")
-    monkeypatch.setenv("OPENAI_RETRY_BASE_DELAY_SECONDS", "oops")
+    monkeypatch.setenv("OPENAI_RETRY_COOLDOWN_SECONDS", "oops")
 
     policy = provider.RetryPolicy.from_env()
     assert policy.max_retries == provider.RetryPolicy.max_retries
-    assert policy.base_delay == provider.RetryPolicy.base_delay
+    assert policy.cooldown == provider.RetryPolicy.cooldown
 
 
 def test_summarize_error_is_short_and_keeps_ray_id():
