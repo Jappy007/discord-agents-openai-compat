@@ -32,10 +32,14 @@ from openai import (
 
 logger = logging.getLogger(__name__)
 
-# Transient upstream/gateway failures. Note that a 502 from a CDN such as
-# Cloudflare is *not* a client bug - the origin behind it is overloaded or
-# misconfigured - but the request itself is safe to send again.
-RETRYABLE_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
+# Transient upstream/gateway failures. Note that 5xx from a CDN such as
+# Cloudflare (520-527, including 524 origin response timeout) are *not*
+# client bugs - the origin is overloaded or misconfigured - but the request
+# itself is safe to send again.
+RETRYABLE_STATUSES = frozenset({
+    408, 409, 429, 500, 502, 503, 504,
+    520, 521, 522, 523, 524, 525, 526, 527,
+})
 DEFAULT_COOLDOWN_SECONDS = 60.0
 
 

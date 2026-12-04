@@ -262,7 +262,12 @@ OPENAI_MODEL=gpt-4o
 
 `OPENAI_MODEL` overrides `api.model` in the YAML. `OPENAI_MAX_OUTPUT_TOKENS`
 and `OPENAI_UTILITY_MODEL` are optional; the utility model handles episode
-distillation and watch checks.
+distillation and watch checks. `MAX_TOOL_LOOP_ITERATIONS` (default 10) and
+`WORKSHOP_TOOL_LOOP_ITERATIONS` (default 25) cap how many model round-trips a
+turn may spend calling tools; `0` means no iteration limit.
+`TURN_WALL_CLOCK_SECONDS` (default 1200, i.e. 20 minutes) is the separate time
+limit that stops further model calls in a long turn; `0` disables it. All three,
+along with the retry settings, are documented in `.env.example`.
 
 ### 3. Configure your bot
 

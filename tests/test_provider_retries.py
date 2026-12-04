@@ -1,4 +1,4 @@
-"""Regression tests for transient model-endpoint failures (Cloudflare 502s)."""
+"""Regression tests for transient model-endpoint failures (Cloudflare 5xx)."""
 
 from types import SimpleNamespace
 
@@ -18,11 +18,12 @@ def make_error(status, body=None, headers=None):
         headers=headers or {},
         request=httpx2.Request("POST", URL),
     )
-    cls = {
-        401: AuthenticationError,
-        502: InternalServerError,
-        503: APIStatusError,
-    }.get(status, APIStatusError)
+    if status == 401:
+        cls = AuthenticationError
+    elif 500 <= status < 600:
+        cls = InternalServerError
+    else:
+        cls = APIStatusError
     return cls("model call failed", response=response, body=body or {})
 
 
@@ -31,6 +32,15 @@ def cloudflare_502():
         "error_name": "origin_bad_gateway",
         "ray_id": "a634617698c6b354",
         "retry_after": 60,
+        "retryable": True,
+    })
+
+
+def cloudflare_524():
+    return make_error(524, {
+        "error_name": "origin_response_timeout",
+        "ray_id": "a64c719e489c4a6b",
+        "retry_after": 120,
         "retryable": True,
     })
 
@@ -85,6 +95,28 @@ async def test_no_cooldown_override_uses_server_hint(monkeypatch):
         client, provider.RetryPolicy(max_retries=1), {"model": "m"})
 
     assert delays == [60.0]
+
+
+async def test_524_origin_timeout_is_retried_with_120s_hint(monkeypatch):
+    client = FakeClient([cloudflare_524(), "ok"])
+    delays = patch_sleep(monkeypatch)
+
+    result = await provider._create_completion(
+        client, provider.RetryPolicy(max_retries=1), {"model": "m"})
+
+    assert result == "ok"
+    assert client.chat.completions.calls == 2
+    assert delays == [120.0]
+
+
+def test_all_cloudflare_origin_errors_are_retryable():
+    for status in range(520, 528):
+        assert provider.is_retryable_api_error(make_error(status)), status
+
+
+def test_524_error_summary_includes_name_and_ray():
+    summary = provider.summarize_api_error(cloudflare_524())
+    assert summary == "HTTP 524, origin_response_timeout, ray a64c719e489c4a6b"
 
 
 async def test_retries_exhausted_reraises_last_error(monkeypatch):

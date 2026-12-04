@@ -31,8 +31,9 @@ either through `OPENAI_MODEL` or `api.model` in the bot YAML.
 
 ## Transient failures and provider outages
 
-Transient responses (429, 408, 409, 500, 502, 503, 504, timeouts and connection
-errors) are retried at the `/chat/completions` request boundary, up to
+Transient responses (429, 408, 409, 500, 502, 503, 504, Cloudflare 520-527
+including 524 origin response timeout, timeouts and connection errors) are
+retried at the `/chat/completions` request boundary, up to
 `OPENAI_MAX_RETRIES` times after the first attempt. Setting
 `OPENAI_RETRY_COOLDOWN_SECONDS` gives a fixed pause that overrides any
 provider hint; when it is unset, the provider's `retry_after` is used (Cloudflare

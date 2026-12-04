@@ -75,6 +75,55 @@ MAX_TOOL_LOOP_ITERATIONS = 10
 # turns get more room than an ordinary conversation turn.
 WORKSHOP_TOOL_LOOP_ITERATIONS = 25
 
+
+def _tool_loop_cap(workshop_turn: bool) -> int:
+    """Model/tool round cap for a turn, overridable from .env.
+
+    Workshop turns (bash/browser/desktop tools) have their own larger cap.
+    A value of 0 means no iteration limit (the turn's wall clock still
+    applies); invalid values fall back to the built-in default.
+    """
+    name = ("WORKSHOP_TOOL_LOOP_ITERATIONS" if workshop_turn
+            else "MAX_TOOL_LOOP_ITERATIONS")
+    default = (WORKSHOP_TOOL_LOOP_ITERATIONS if workshop_turn
+               else MAX_TOOL_LOOP_ITERATIONS)
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %s", name, raw, default)
+        return default
+    if value < 0:
+        logger.warning("Negative %s=%r; using %s", name, raw, default)
+        return default
+    return value  # 0 = unlimited
+
+
+def _turn_wall_clock_seconds() -> float:
+    """Hard time limit for a single turn, overridable from .env.
+
+    This stops new model calls once the turn has been running for this many
+    seconds, regardless of the tool-loop iteration cap. Zero disables it.
+    """
+    name = "TURN_WALL_CLOCK_SECONDS"
+    raw = os.getenv(name)
+    if raw is None:
+        return float(WORKSHOP_TURN_WALL_CLOCK_SECONDS)
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %s", name, raw,
+                       WORKSHOP_TURN_WALL_CLOCK_SECONDS)
+        return float(WORKSHOP_TURN_WALL_CLOCK_SECONDS)
+    if value < 0:
+        logger.warning("Negative %s=%r; using %s", name, raw,
+                       WORKSHOP_TURN_WALL_CLOCK_SECONDS)
+        return float(WORKSHOP_TURN_WALL_CLOCK_SECONDS)
+    return value  # 0 = no wall clock
+
+
 # A turn that may stay quiet says so with SILENT_REPLY. Models reaching for
 # it also write <silence/>, <silent> or </silent>: the whole reply being one
 # such tag is silence; the tag inside other text is just text.
@@ -1704,7 +1753,9 @@ class ReactiveEngine:
         workshop_turn = any(
             (t.get("name") or t.get("type")) in ("bash", "browser", "desktop")
             for t in (api_params.get("tools") or []))
-        cap = WORKSHOP_TOOL_LOOP_ITERATIONS if workshop_turn else MAX_TOOL_LOOP_ITERATIONS
+        cap = _tool_loop_cap(workshop_turn)
+        has_cap = cap > 0  # 0 disables the iteration cap
+        wall_clock = _turn_wall_clock_seconds()
         # web_fetch provenance (0.15.0): URLs from user turns (never tool
         # results) plus web_search results as they happen this turn.
         from tools.client_web_tools import allowed_urls_from_messages, urls_in_text
@@ -1749,8 +1800,9 @@ class ReactiveEngine:
                 )
 
             if response.stop_reason == "tool_use":
-                # Safety cap: a model that keeps requesting tools must not loop unbounded
-                if loop_iteration >= cap:
+                # Safety cap: a model that keeps requesting tools must not loop
+                # unbounded (unless the cap is explicitly disabled with 0)
+                if has_cap and loop_iteration >= cap:
                     logger.warning(f"Tool use loop exceeded {cap} iterations{log_suffix}")
                     if (fallback_text and not result.did_send
                             and not result.stayed_silent and not result.reaction_used):
@@ -1758,8 +1810,10 @@ class ReactiveEngine:
                     break
                 # Turn wall clock (spec 7.1): no new model calls past it; the
                 # workshop's commands carry on as jobs and report back
-                if time.monotonic() - started >= WORKSHOP_TURN_WALL_CLOCK_SECONDS:
-                    logger.warning(f"Turn wall clock reached{log_suffix} - ending the turn")
+                if wall_clock and time.monotonic() - started >= wall_clock:
+                    logger.warning(
+                        f"Turn wall clock reached ({wall_clock:.0f}s)"
+                        f"{log_suffix} - ending the turn")
                     if fallback_text and not result.did_send:
                         result.response_text = result.response_text or (
                             "That's taking longer than one go allows - anything still running "
@@ -1879,7 +1933,7 @@ class ReactiveEngine:
                 # - sending WAS the response)
                 if (not result.response_text.strip() and result.tools_were_used
                         and not result.did_send
-                        and loop_iteration < cap):
+                        and (not has_cap or loop_iteration < cap)):
                     logger.warning(f"Tools used but no text response{log_suffix} - reprompting (iteration {loop_iteration})")
                     api_params["messages"].append({"role": "assistant", "content": response.content})
                     api_params["messages"].append({
@@ -1898,7 +1952,7 @@ class ReactiveEngine:
                         and re.search(r"\battach(?:ed|ment|ments|ing)?\b",
                                       result.response_text, re.IGNORECASE)):
                     if (attachment_nudges < 2
-                            and loop_iteration < cap):
+                            and (not has_cap or loop_iteration < cap)):
                         if attachment_nudges == 0:
                             note_text = (
                                 "<system_note>Your reply mentions an attached file, "
