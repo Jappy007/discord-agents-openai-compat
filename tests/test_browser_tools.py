@@ -12,7 +12,8 @@ from core.workshop.jobs import JobStore
 from core.workshop.scopes import Scope
 from core.workshop.service import Workshop
 from core.workshop.state import WorkshopState
-from tools.browser_tools import BROWSER_TOOL, desktop_enabled, run_browser, url_host
+from tools.browser_tools import (BROWSER_TOOL, CHESS_HOSTS, browser_session, desktop_enabled,
+                                 run_browser, setup_script, url_host)
 
 
 def make_config(**workshop):
@@ -41,7 +42,26 @@ def test_desktop_enabled_needs_the_setting():
 def test_browser_tool_schema_is_plain_json():
     assert BROWSER_TOOL["name"] == "browser"
     assert BROWSER_TOOL["input_schema"]["required"] == ["action"]
-    assert "snapshot" in BROWSER_TOOL["input_schema"]["properties"]["action"]["enum"]
+    enum = BROWSER_TOOL["input_schema"]["properties"]["action"]["enum"]
+    assert "snapshot" in enum
+    assert {"batch", "eval", "chess_move"} <= set(enum)
+    assert "commands" in BROWSER_TOOL["input_schema"]["properties"]
+
+
+def test_browser_session_is_stable_and_sanitized():
+    from core.workshop.scopes import Scope
+    assert browser_session(Scope("server", "123")) == "da-browser-server-123"
+    assert browser_session(Scope("dm", "a/b c")) == "da-browser-dm-a-b-c"
+
+
+def test_setup_script_pins_the_arm64_binary():
+    script = setup_script()
+    assert "agent-browser-$PLATFORM" in script
+    assert "releases/download/v0.45.0" in script
+    assert "aarch64|arm64) PLATFORM=linux-arm64" in script
+    assert "dcdab91ae7ce8ee3bd6a189e3e5ce41b8f713e4b07c25cb18506b984960cd224" in script
+    assert "python-chess" in script
+    assert "stockfish" in script
 
 
 def test_url_host_only_accepts_public_names():
@@ -64,8 +84,8 @@ def scripted_runner(sb, argv, env):
     log = argv[5]
     if "setup.sh" in command:
         sb.write(log, b"browser ready\n")
-        sb.write("/etc/.da-browser-ready", b"1")
-        sb.write("/workspace/.browser/ready", b"1")
+        sb.write("/etc/.da-browser-ready-v2", b"1")
+        sb.write("/workspace/.browser/ready-v2", b"1")
     elif "driver.py" in command:
         sb.write(log, b"done\n")
         action = json.loads(sb.files["/workspace/.browser/action.json"])
@@ -126,3 +146,34 @@ async def test_screenshot_returns_an_image_block(workshop):
     assert isinstance(result, dict)
     assert result["file_data"]["media_type"] == "image/png"
     assert base64.b64decode(result["file_data"]["data"]).startswith(b"\x89PNG")
+
+
+@pytest.mark.asyncio
+async def test_batch_and_eval_are_validated(workshop):
+    result = await run_browser(workshop, {"action": "batch"}, server_id="1", channel_id="2")
+    assert "non-empty" in result
+    result = await run_browser(workshop, {"action": "batch", "commands": [{"bad": 1}]},
+                               server_id="1", channel_id="2")
+    assert "array of strings" in result
+    result = await run_browser(workshop, {"action": "eval"}, server_id="1", channel_id="2")
+    assert "needs a `script`" in result
+
+
+@pytest.mark.asyncio
+async def test_batch_and_chess_move_reach_the_driver(workshop):
+    result = await run_browser(workshop, {"action": "batch",
+                                          "commands": ["snapshot -i", ["click", "@e2"]]},
+                               server_id="1", channel_id="2")
+    assert "URL:" in result
+    result = await run_browser(workshop, {"action": "chess_move", "from_square": "e2",
+                                          "to_square": "e4"},
+                               server_id="1", channel_id="2")
+    assert "URL:" in result
+
+
+@pytest.mark.asyncio
+async def test_chess_com_mention_grants_both_hosts(workshop):
+    scope = Scope("server", "1")
+    await run_browser(workshop, {"action": "snapshot", "text": "let's play on chess.com"},
+                      server_id="1", channel_id="2")
+    assert CHESS_HOSTS <= workshop._live_grants(scope.key)

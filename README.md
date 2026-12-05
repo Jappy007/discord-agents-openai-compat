@@ -123,11 +123,14 @@ ends its turn with:
   `/workspace/inbox`. The dashboard's Workshop tab shows scope status, disk
   use, pending approvals, jobs, and helper transcripts.
 - **Browser (opt-in)** — with `workshop.desktop: browser` the bot gets a real
-  headless Chromium inside the same sandbox. It reads pages as cheap DOM text
-  snapshots, takes screenshots when layout matters, and keeps logins in
-  `/workspace` between turns. Sites a person linked in the conversation can be
-  opened directly; other hosts still go through `request_network_access`.
-  First use installs Chromium into that scope (a few minutes on an RPi4).
+  headless Chromium inside the same sandbox, driven through agent-browser's
+  persistent daemon: the browser stays warm between turns, `snapshot` reads a
+  compact accessibility tree with element refs, `batch` runs several actions
+  in one call, and logins live in `/workspace`. `chess_move` plays a chess.com
+  move in one call (Stockfish + `python-chess` + batched clicks). Sites a
+  person linked in the conversation can be opened directly; other hosts still
+  go through `request_network_access`. First use installs the CLI, Chromium
+  and Stockfish into that scope (a few minutes on an RPi4).
 - **Desktop (opt-in)** — `workshop.desktop: desktop` adds a minimal X display
   (Xvfb + Openbox, 1024×768) the bot can see and control: screenshots, clicks,
   typing, keys, scrolling and app launches. No GNOME/KDE — the point is to fit

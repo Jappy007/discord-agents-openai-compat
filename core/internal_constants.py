@@ -412,7 +412,7 @@ WORKSHOP_SHELF_LINE = (" The repository is your shelf: what the server should ke
                        " find it without you, goes there with save_output.")
 WORKSHOP_DM_LINE = " This one belongs to this DM alone."
 WORKSHOP_BROWSER_PROMPT = """<browser>
-You can use a real browser in your workshop with the `browser` tool. `snapshot` reads the page as text and is cheap; `screenshot` shows pixels and costs more, so use it when layout matters. `open`, `click`, `type`, `press` and `back` act on the page. It keeps your logins between turns. Downloads and files stay in /workspace.
+You can use a real browser in your workshop with the `browser` tool. `snapshot` reads a compact text view with @eN refs and is cheap; `screenshot` shows pixels and costs more, so use it when layout matters. `open`, `click`, `type`, `press` and `back` act on the page. `batch` runs several actions in one call: use it for any multi-step task, never one click per model turn. `eval` runs JavaScript when you need data the page doesn't show as text. The browser stays open between turns and keeps your logins. On chess.com use `chess_move` to play a move in one call; give it from_square and to_square if you chose the move from a screenshot, otherwise let it pick with the engine. Downloads and files stay in /workspace.
 </browser>"""
 WORKSHOP_DESKTOP_PROMPT = """<desktop>
 You also have a small desktop in your workshop (a 1024x768 screen with a window manager). Use the `desktop` tool to screenshot it and click, type or scroll. To open a browser window, launch `/workspace/.desktop/browser <url>`. For web pages, prefer the `browser` tool: reading text beats looking at pixels. The desktop is for things a browser can't do.
@@ -498,13 +498,28 @@ WORKSHOP_PENDING_APPROVALS_PER_SCOPE = 5
 # Browser (the 'browser' desktop setting): a headless Chromium driven inside
 # the scope's sandbox. Its profile lives on /workspace so logins survive turns.
 WORKSHOP_BROWSER_DIR = "/workspace/.browser"
-WORKSHOP_BROWSER_TIMEOUT_S = 120          # one action, including a cold browser start
-WORKSHOP_BROWSER_SETUP_TIMEOUT_S = 900    # pip + Chromium + apt deps on a small host
+WORKSHOP_BROWSER_TIMEOUT_S = 120          # one action, including a slow first command
+WORKSHOP_BROWSER_SETUP_TIMEOUT_S = 900    # CLI + Chromium + engine + apt deps on a small host
 WORKSHOP_URL_GRANT_SECONDS = 3600         # a host from a person's link, remembered for an hour
 WORKSHOP_SCREENSHOTS_PER_TURN = 6          # image blocks are expensive; snapshots are free-ish
 WORKSHOP_BROWSER_SNAPSHOT_CHARS = 6000    # DOM text returned by a snapshot
 WORKSHOP_BROWSER_SCREENSHOT_MAX_BYTES = 2 * 1024 * 1024
 WORKSHOP_BROWSER_SCREENSHOT_SIZE = (1024, 768)   # keep vision tokens sane
+
+# agent-browser (persistent driver). Native binaries are GitHub release assets:
+# the workshop proxy already allowlists objects.githubusercontent.com, so no npm
+# registry access is needed. Chrome for Testing has no arm64 Linux build, so the
+# engine is the distro Chromium the old Playwright driver already installed.
+WORKSHOP_BROWSER_AB_VERSION = "0.45.0"
+WORKSHOP_BROWSER_AB_RELEASE = ("https://github.com/vercel-labs/agent-browser/"
+                               "releases/download/v{version}/agent-browser-{platform}")
+WORKSHOP_BROWSER_AB_SHA256 = {
+    "linux-arm64": "dcdab91ae7ce8ee3bd6a189e3e5ce41b8f713e4b07c25cb18506b984960cd224",
+    "linux-x64": "5eff2baaabb337ec728e4571ccfb228ad1fb6babce529fcaf7a6062fcdec6087",
+}
+WORKSHOP_BROWSER_SESSION = "da-browser"   # prefix; the scope id is appended
+WORKSHOP_BROWSER_MAX_OUTPUT = 12000       # bound what page output can reach context
+WORKSHOP_BROWSER_STOCKFISH_DEPTH = 8      # fast enough on an RPi4
 
 # Pixel desktop (the 'desktop' setting): a minimal X display, not a full DE.
 WORKSHOP_DESKTOP_DIR = "/workspace/.desktop"

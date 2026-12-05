@@ -135,10 +135,11 @@ workshop:
   allowlist: []                # extra hosts every scope may download from
   open_internet: []            # scope ids allowed any public host (still port 443 only)
   # Optional desktop layer: off | browser | desktop.
-  #   browser - headless Chromium (DOM snapshots + screenshots)
+  #   browser - headless Chromium via agent-browser's persistent daemon:
+  #             @eN snapshots, batched actions, and a one-call chess_move
   #   desktop - that plus a small X display the bot can click at (Xvfb + Openbox)
-  # First use installs Chromium / the X tools into that scope (a few minutes
-  # on an RPi4). Links a person posted can be opened directly; other hosts need
+  # First use installs the CLI, Chromium, Stockfish / the X tools into that
+  # scope (a few minutes on an RPi4). Links a person posted can be opened directly; other hosts need
   # approval. Screenshots need a vision model; set api.vision: false if not.
   desktop: off
 

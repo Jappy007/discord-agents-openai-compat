@@ -11,6 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 **Status:** Pre-release (beta).
 
+### Added
+- **The browser tool now uses agent-browser's persistent daemon.** Instead of
+  cold-launching Playwright Chromium for every action, the scope installs a
+  native agent-browser CLI (pinned release binary, SHA-256 checked) plus the
+  distro Chromium and Stockfish. One session per scope keeps the browser and
+  its logins alive between Discord turns. `snapshot` returns a compact
+  accessibility tree with `@eN` refs; `batch` runs a whole action sequence in
+  one CLI call; `eval` reads page state; and `chess_move` plays a chess.com move
+  in one call — reconstructing the position from the move list with
+  `python-chess`, choosing a move with Stockfish (or taking one from a
+  screenshot), and dispatching the clicks through `batch`. The
+  `workshop.desktop: browser` prompt teaches all of this.
+
 ### Changed
 - **OpenAI-compatible endpoints are now the only provider.** The native
   Anthropic client and every feature that only existed as an Anthropic

@@ -1,38 +1,50 @@
-"""The `browser` tool (phase 1 of the desktop): a real headless Chromium inside
-the scope's sandbox, driven by Playwright. The user-data-dir lives on
-/workspace, so logins and cookies survive turns; each action is one command
-in the workshop, with its own timeout and the scope's proxy credential.
+"""The `browser` tool: a real browser in the workshop, driven through
+agent-browser's persistent daemon.
 
-A single tool with an `action` parameter keeps the tool list (and the cached
-system prefix) small. DOM snapshots are the cheap default; screenshots are
-explicit and returned as image blocks.
+The CLI itself is short-lived. A background daemon keeps one Chromium alive
+between turns, so an action costs a command round-trip rather than a cold
+browser start. `snapshot` reads a compact accessibility tree with `@eN` refs;
+`batch` runs a whole sequence in one call, which is what makes a live chess game
+possible — one model decision per move instead of one per click.
 """
 import base64
 import ipaddress
 import json
+import pathlib
+import re
 from urllib.parse import urlparse
 
 from core.internal_constants import (
+    WORKSHOP_BROWSER_AB_RELEASE,
+    WORKSHOP_BROWSER_AB_SHA256,
+    WORKSHOP_BROWSER_AB_VERSION,
     WORKSHOP_BROWSER_DIR,
+    WORKSHOP_BROWSER_MAX_OUTPUT,
     WORKSHOP_BROWSER_SCREENSHOT_MAX_BYTES,
-    WORKSHOP_BROWSER_SETUP_TIMEOUT_S,
     WORKSHOP_BROWSER_SNAPSHOT_CHARS,
     WORKSHOP_BROWSER_TIMEOUT_S,
+    WORKSHOP_BROWSER_SETUP_TIMEOUT_S,
+    WORKSHOP_BROWSER_SESSION,
 )
 from core.workshop.backend import SandboxUnavailable
 from core.workshop.service import WorkshopUnavailable
 from tools.desktop_tools import desktop_enabled, shot_budget_message, take_shot
 
-ACTIONS = ("open", "navigate", "click", "type", "press", "snapshot", "screenshot", "back")
+ACTIONS = ("open", "navigate", "click", "type", "press", "snapshot",
+           "screenshot", "back", "batch", "eval", "chess_move")
+
+_SESSION_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 
 
 BROWSER_TOOL = {
     "name": "browser",
     "description": (
-        "Use a real web browser in your workshop. DOM snapshots are cheap; a "
-        "screenshot shows pixels and costs more, so use it when layout matters. "
-        "The browser keeps your logins between turns. Sites a person mentioned "
-        "in the conversation can be opened directly; other hosts need "
+        "Use a real browser in your workshop. `snapshot` reads a compact text "
+        "view with @eN refs and is cheap; `screenshot` shows pixels and costs "
+        "more, so use it when layout matters. `batch` runs several actions in "
+        "one call — use it for any multi-step task (especially chess.com moves). "
+        "The browser stays open between turns and keeps your logins. Sites a "
+        "person mentioned can be opened directly; other hosts need "
         "request_network_access first. Use `bash` for files and downloads."
     ),
     "input_schema": {
@@ -43,18 +55,25 @@ BROWSER_TOOL = {
             "url": {"type": "string", "description": "For open/navigate: an https:// URL."},
             "selector": {"type": "string",
                          "description": "For click/type: a CSS selector, text=LABEL, "
-                                        "or role=button:NAME."},
+                                        "role=button:NAME, or an @eN ref from the last snapshot."},
             "text": {"type": "string", "description": "For type: the text to enter."},
             "key": {"type": "string", "description": "For press: a key like Enter or Tab."},
+            "commands": {"type": "array",
+                         "description": "For batch: command strings or argv arrays, "
+                                        "e.g. [\"snapshot -i\", [\"click\", \"@e3\"]]."},
+            "script": {"type": "string", "description": "For eval: JavaScript to run on the page."},
+            "from_square": {"type": "string", "description": "For chess_move: e.g. e2."},
+            "to_square": {"type": "string", "description": "For chess_move: e.g. e4."},
+            "promotion": {"type": "string",
+                          "description": "For chess_move: q, r, b or n (optional)."},
+            "depth": {"type": "integer",
+                      "description": "For chess_move: Stockfish depth when no move is given."},
         },
         "required": ["action"],
     },
 }
 
 
-# Runs on the host only to decide whether a URL a person mentioned may be
-# opened without an operator approval. The proxy still checks it; this just
-# avoids making the model ask for every host in a link someone posted.
 def url_host(url: str) -> str | None:
     try:
         parsed = urlparse((url or "").strip())
@@ -70,120 +89,315 @@ def url_host(url: str) -> str | None:
         return host if "." in host else None
 
 
+def browser_session(scope) -> str:
+    """Stable agent-browser session per scope. Sessions own a daemon and a
+    browser, so this is what keeps a game alive between Discord turns."""
+    raw = f"{WORKSHOP_BROWSER_SESSION}-{scope.kind}-{scope.id}"
+    return _SESSION_UNSAFE.sub("-", raw).strip("-")[:80] or WORKSHOP_BROWSER_SESSION
+
+
+# Host-only: allowlist the chess host when someone names the game without a
+# full URL. The proxy still enforces public IP, port 443 and SNI.
+CHESS_HOSTS = frozenset(("chess.com", "www.chess.com"))
+
+
+# One-time installation inside the scope. agent-browser ships native binaries
+# as GitHub release assets, which the workshop's proxy already allows — no npm
+# registry access is needed. Chrome for Testing has no arm64 Linux build, so the
+# engine is the distro Chromium (already used by the old Playwright driver).
 SETUP_SCRIPT = r"""#!/bin/bash
 set -e
-mkdir -p /workspace/.browser/browsers
-python3 -m pip install -q --no-cache-dir --disable-pip-version-check playwright
-# In desktop mode apt already installed Chromium; don't download a second one.
-if [ ! -x /usr/bin/chromium ]; then
-  export PLAYWRIGHT_BROWSERS_PATH=/workspace/.browser/browsers
-  python3 -m playwright install chromium
-  python3 -m playwright install-deps chromium
+BASE=/workspace/.browser
+mkdir -p "$BASE/browsers" "$BASE/profile" "$BASE/sockets"
+AB="$BASE/agent-browser"
+if [ ! -x "$AB" ]; then
+  case "$(uname -m)" in
+    aarch64|arm64) PLATFORM=linux-arm64 ;;
+    x86_64|amd64)  PLATFORM=linux-x64 ;;
+    *) echo "agent-browser has no binary for $(uname -m)" >&2; exit 1 ;;
+  esac
+  URL="RELEASE_URL"
+  curl -fsSL "$URL" -o "$AB"
+  chmod +x "$AB"
+  case "$PLATFORM" in
+    linux-arm64) SUM=SUMS_ARM64 ;;
+    linux-x64)   SUM=SUMS_X64 ;;
+  esac
+  echo "$SUM  $AB" | sha256sum -c - >/dev/null
 fi
-touch /etc/.da-browser-ready
-touch /workspace/.browser/ready
+if [ ! -x /usr/bin/chromium ] || ! command -v stockfish >/dev/null 2>&1; then
+  apt-get update -q >/dev/null
+  apt-get install -y -q --no-install-recommends chromium stockfish >/dev/null
+fi
+python3 -m pip install -q --no-cache-dir --disable-pip-version-check --root-user-action=ignore python-chess
+cat > "$BASE/ab-config.json" <<'EOF'
+{
+  "executablePath": "/usr/bin/chromium",
+  "args": "--no-sandbox,--disable-dev-shm-usage,--disable-gpu",
+  "proxyBypass": "localhost,127.0.0.1,host.microsandbox.internal",
+  "idleTimeout": "0",
+  "maxOutput": MAX_OUTPUT,
+  "contentBoundaries": true,
+  "screenshotFormat": "png"
+}
+EOF
+touch /etc/.da-browser-ready-v2
+touch "$BASE/ready-v2"
 echo 'browser ready'
 """
 
-# Written once into /workspace/.browser/driver.py and run with the scope's
-# proxy environment. Chromium is launched fresh per call: cold start costs a
-# second or two on an RPi4, but there is no long-lived process to leak state
-# across scopes, and a hung action is bounded by the command timeout.
-DRIVER_SCRIPT = r'''import json, os, pathlib, sys, traceback
+
+def setup_script() -> str:
+    sums = WORKSHOP_BROWSER_AB_SHA256
+    return (SETUP_SCRIPT
+            .replace("RELEASE_URL", WORKSHOP_BROWSER_AB_RELEASE.format(
+                version=WORKSHOP_BROWSER_AB_VERSION, platform="$PLATFORM"))
+            .replace("MAX_OUTPUT", str(WORKSHOP_BROWSER_MAX_OUTPUT))
+            .replace("SUMS_ARM64", sums.get("linux-arm64", ""))
+            .replace("SUMS_X64", sums.get("linux-x64", "")))
+
+
+# Written once into /workspace/.browser/driver.py. Each action is one short
+# CLI call against the daemon; the result.json file-RPC shape is kept so the
+# tool-result image path in reactive_engine needs no changes.
+DRIVER_SCRIPT = r'''import json, pathlib, shlex, subprocess, traceback
 from urllib.parse import urlparse
 
 BASE = pathlib.Path("/workspace/.browser")
 STATE = BASE / "state.json"
 RESULT = BASE / "result.json"
 SHOT = BASE / "screenshot.png"
+AB = str(BASE / "agent-browser")
+CONFIG = str(BASE / "ab-config.json")
+PROFILE = str(BASE / "profile")
+CHESS = str(BASE / "chess_move.py")
 
 
-def proxy_kwargs():
-    url = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
-    if not url:
+def parse_json(text):
+    text = (text or "").strip()
+    if not text:
         return None
-    p = urlparse(url)
-    kw = {"server": f"http://{p.hostname}:{p.port or 80}",
-          "bypass": "localhost,127.0.0.1,host.microsandbox.internal"}
-    if p.username:
-        kw["username"] = p.username
-    if p.password:
-        kw["password"] = p.password
-    return kw
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    for opener, closer in (("{", "}"), ("[", "]")):
+        i, j = text.find(opener), text.rfind(closer)
+        if i >= 0 and j > i:
+            try:
+                return json.loads(text[i:j + 1])
+            except ValueError:
+                continue
+    return None
 
 
-def call(page, action, a):
-    if action in ("open", "navigate"):
-        url = (a.get("url") or "").strip()
-        if urlparse(url).scheme not in ("http", "https"):
-            raise ValueError("open/navigate needs an http(s) URL")
-        page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        return "opened"
-    if action in ("click", "type"):
-        sel = (a.get("selector") or "").strip()
-        if not sel:
-            raise ValueError(f"{action} needs a selector")
-        if sel.startswith("text="):
-            loc = page.get_by_text(sel[5:], exact=False).first
-        elif sel.startswith("role="):
-            role, _, name = sel[5:].partition(":")
-            loc = page.get_by_role(role.strip(), name=name.strip() if name else None).first
-        else:
-            loc = page.locator(sel).first
-        if action == "click":
-            loc.click(timeout=15000)
-            return "clicked"
-        loc.fill(a.get("text") or "", timeout=15000)
-        return "typed"
-    if action == "press":
-        key = (a.get("key") or "").strip()
-        if not key:
-            raise ValueError("press needs a key")
-        page.keyboard.press(key)
-        return f"pressed {key}"
-    if action == "back":
-        page.go_back(wait_until="domcontentloaded", timeout=30000)
-        return "went back"
-    if action == "screenshot":
-        page.screenshot(path=str(SHOT), full_page=False, type="png")
-        return "screenshot saved"
-    if action == "snapshot":
-        return "snapshot"
-    raise ValueError(f"unknown action {action!r}")
+def field(obj, *names):
+    if isinstance(obj, dict):
+        for name in names:
+            if isinstance(obj.get(name), str):
+                return obj[name]
+        for value in obj.values():
+            got = field(value, *names)
+            if got:
+                return got
+    elif isinstance(obj, list):
+        for value in obj:
+            got = field(value, *names)
+            if got:
+                return got
+    return None
+
+
+def find_box(obj):
+    if isinstance(obj, dict):
+        if all(k in obj for k in ("x", "y", "width", "height")):
+            return obj
+        for value in obj.values():
+            got = find_box(value)
+            if got:
+                return got
+    elif isinstance(obj, list):
+        for value in obj:
+            got = find_box(value)
+            if got:
+                return got
+    return None
+
+
+def base(action):
+    return [AB, "--config", CONFIG, "--session",
+            action.get("_session") or "da-browser-default",
+            "--profile", PROFILE, "--json"]
+
+
+def run(argv, stdin=None, timeout=60):
+    proc = subprocess.run(argv, input=stdin, capture_output=True, text=True,
+                          timeout=timeout)
+    data = parse_json(proc.stdout)
+    raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+    if data is None and not raw:
+        raw = f"agent-browser exited {proc.returncode} without output"
+    for result in (data, data.get("data") if isinstance(data, dict) else None):
+        if isinstance(result, dict) and result.get("success") is False:
+            raise RuntimeError(str(result.get("error") or result.get("message") or raw)[:400])
+    return proc.returncode, data, raw
+
+
+def as_text(data, raw, limit):
+    if isinstance(data, str):
+        return data[:limit]
+    text = field(data, "text", "snapshot", "tree", "result", "output", "stdout",
+                 "message", "url", "title", "value")
+    if text is not None:
+        return text[:limit]
+    if data is None:
+        return raw[:limit]
+    return json.dumps(data, ensure_ascii=False)[:limit]
+
+
+BOARD_JS = r"""(() => {
+  const b = document.querySelector('cg-board');
+  const cls = (b ? b.className : '') + ' ' + (b && b.parentElement ? b.parentElement.className : '');
+  const orientation = /orientation-black/.test(cls) ? 'black' : 'white';
+  const sanRe = /^(?:O-O(?:-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?)$/;
+  const sans = Array.from(document.querySelectorAll('move, .move, .move-node, [class*="move"], [data-san]'))
+    .map(e => (e.getAttribute('data-san') || e.getAttribute('title') || e.innerText || '').trim())
+    .filter(t => sanRe.test(t)).slice(0, 400);
+  return JSON.stringify({orientation: orientation, sans: sans});
+})()"""
+
+
+def chess_move(action, argv, limit):
+    box = None
+    for selector in ("cg-board", "#board", ".board", "board"):
+        code, data, raw = run(argv + ["get", "box", selector])
+        box = find_box(data)
+        if box:
+            break
+    if not box:
+        raise RuntimeError("I can't find the chess board on the page")
+
+    code, data, raw = run(argv + ["eval", BOARD_JS])
+    state = data if isinstance(data, dict) else parse_json(as_text(data, raw, limit * 2))
+    if isinstance(state, str):
+        state = parse_json(state)
+    if not isinstance(state, dict):
+        state = {}
+
+    supplied = {}
+    if action.get("from_square") and action.get("to_square"):
+        supplied = {"from": action["from_square"], "to": action["to_square"],
+                    "promotion": action.get("promotion") or ""}
+
+    payload = json.dumps({
+        "sans": state.get("sans") or [],
+        "orientation": state.get("orientation") or "white",
+        "board": box,
+        "move": supplied,
+        "depth": action.get("depth") or 8,
+    })
+    proc = subprocess.run(["python3", CHESS], input=payload, capture_output=True,
+                          text=True, timeout=30)
+    plan = parse_json(proc.stdout)
+    if not plan or not plan.get("ok"):
+        raise RuntimeError((plan or {}).get("error") or proc.stderr or "chess_move failed")
+
+    commands = [[str(part) for part in command] for command in plan["commands"]]
+    code, data, raw = run(argv + ["batch", "--json", "--bail"],
+                          stdin=json.dumps(commands))
+    read = f"Read {len(state.get('sans') or [])} moves (orientation: {state.get('orientation') or 'white'}). "
+    detail = read + plan["summary"] + "\n" + as_text(data, raw, limit)
+    for warning in plan.get("warnings") or []:
+        detail += "\nWarning: " + str(warning)
+    return detail, False
 
 
 def main():
-    a = json.loads((BASE / "action.json").read_text())
-    action = a.get("action")
-    state = json.loads(STATE.read_text()) if STATE.exists() else {"url": "about:blank"}
-    out = {"ok": False}
+    action = json.loads((BASE / "action.json").read_text())
+    limit = int(action.get("_snapshot_chars", 6000)) * 2
+    name = (action.get("action") or "").strip()
+    argv = base(action)
+    screenshot = False
     try:
-        from playwright.sync_api import sync_playwright
-        kw = {"executable_path": "/usr/bin/chromium"} if pathlib.Path("/usr/bin/chromium").exists() else {}
-        with sync_playwright() as p:
-            ctx = p.chromium.launch_persistent_context(
-                user_data_dir=str(BASE / "profile"), headless=True, proxy=proxy_kwargs(),
-                viewport={"width": 1024, "height": 768},
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"], **kw)
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            detail = call(page, action, a)
-            state["url"] = page.url
-            try:
-                state["title"] = page.title()
-            except Exception:
-                state["title"] = ""
-            STATE.write_text(json.dumps(state))
-            text = f"URL: {state['url']}\nTitle: {state.get('title', '')}\n{detail}"
-            if action == "snapshot":
-                body = page.locator("body")
-                visible = body.inner_text(timeout=5000) if body.count() else "(no body)"
-                text += "\n" + visible[:a.get("_snapshot_chars", 6000)]
-            out = {"ok": True, "text": text, "screenshot": action == "screenshot"}
-            ctx.close()
-    except Exception as e:
-        out = {"ok": False, "error": f"{type(e).__name__}: {e}",
-               "trace": traceback.format_exc(limit=2)}
-    RESULT.write_text(json.dumps(out))
+        if name in ("open", "navigate"):
+            url = (action.get("url") or "").strip()
+            if urlparse(url).scheme not in ("http", "https"):
+                raise ValueError("open/navigate needs an http(s) URL")
+            run(argv + ["open", url])
+            detail = "opened"
+        elif name == "snapshot":
+            code, data, raw = run(argv + ["snapshot", "-i"])
+            detail = as_text(data, raw, limit)
+        elif name in ("click", "type"):
+            sel = (action.get("selector") or "").strip()
+            if not sel:
+                raise ValueError(f"{name} needs a selector")
+            text_value = action.get("text") or ""
+            verb = "click" if name == "click" else "fill"
+            if sel.startswith("text="):
+                target = ["find", "text", sel[5:], verb]
+                if name == "type":
+                    target += ["--", text_value]
+            elif sel.startswith("role="):
+                role, _, label = sel[5:].partition(":")
+                target = ["find", "role", role.strip(), verb]
+                if label:
+                    target += ["--name", label.strip()]
+                if name == "type":
+                    target += ["--", text_value]
+            elif name == "type":
+                target = ["fill", sel, "--", text_value]
+            else:
+                target = [verb, sel]
+            run(argv + target)
+            detail = "clicked" if name == "click" else "typed"
+        elif name == "press":
+            key = (action.get("key") or "").strip()
+            if not key:
+                raise ValueError("press needs a key")
+            run(argv + ["press", key])
+            detail = "pressed " + key
+        elif name == "back":
+            run(argv + ["back"])
+            detail = "went back"
+        elif name == "screenshot":
+            run(argv + ["screenshot", str(SHOT)])
+            screenshot = SHOT.exists()
+            detail = "screenshot saved" if screenshot else "screenshot not written"
+        elif name == "eval":
+            code, data, raw = run(argv + ["eval", action.get("script") or ""])
+            detail = as_text(data, raw, limit)
+        elif name == "batch":
+            commands = action.get("commands") or []
+            normal = []
+            for command in commands:
+                normal.append(shlex.split(command) if isinstance(command, str)
+                              else [str(part) for part in command])
+            if not normal:
+                raise ValueError("batch needs at least one command")
+            code, data, raw = run(argv + ["batch", "--json", "--bail"],
+                                  stdin=json.dumps(normal))
+            detail = as_text(data, raw, limit)
+        elif name == "chess_move":
+            detail, screenshot = chess_move(action, argv, limit)
+        else:
+            raise ValueError(f"unknown action {name!r}")
+
+        code, data, raw = run(argv + ["get", "url"])
+        url = as_text(data, raw, 512).strip()
+        code, data, raw = run(argv + ["get", "title"])
+        title = as_text(data, raw, 512).strip()
+        RESULT.write_text(json.dumps({
+            "ok": True,
+            "text": f"URL: {url}\nTitle: {title}\n{detail}",
+            "screenshot": screenshot,
+        }))
+    except Exception as exc:
+        RESULT.write_text(json.dumps({
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "trace": traceback.format_exc(limit=2),
+        }))
 
 
 main()
@@ -200,6 +414,18 @@ async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
         return f"Error: browser action must be one of {', '.join(ACTIONS)}."
     if action == "screenshot" and not take_shot(screenshot_budget):
         return shot_budget_message()
+    if action == "batch":
+        commands = tool_input.get("commands")
+        if not isinstance(commands, list) or not commands:
+            return "Error: batch needs a non-empty `commands` array."
+        for command in commands:
+            if not (isinstance(command, str) or
+                    (isinstance(command, list) and command and
+                     all(isinstance(part, str) for part in command))):
+                return "Error: each batch command must be a string or an array of strings."
+    if action == "eval" and not isinstance(tool_input.get("script"), str):
+        return "Error: eval needs a `script` string."
+
     scope = workshop.scope_for_turn(server_id, channel_id, parent_id=parent_id,
                                     is_thread=is_thread)
     name = await workshop.sandbox(scope)
@@ -207,21 +433,34 @@ async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
     # A host a person mentioned in this conversation gets a short-lived grant;
     # the proxy's public-IP and SNI checks still apply to every connection.
     url = (tool_input.get("url") or "").strip()
-    if url and url in set(user_urls or ()):
+    mentioned = set(user_urls or ())
+    if url in mentioned:
         host = url_host(url)
         if host:
             workshop.grant_hosts(scope.key, {host})
+    text = (tool_input.get("text") or "").lower()
+    if "chess.com" in text or any("chess.com" in str(u).lower() for u in mentioned):
+        workshop.grant_hosts(scope.key, CHESS_HOSTS)
+
+    chess_source = pathlib.Path(__file__).with_name("chess_move.py")
+    try:
+        chess_code = chess_source.read_text()
+    except OSError as exc:
+        return f"The chess helper is missing from this install: {exc}."
 
     try:
         await workshop.backend.write_file(name, f"{WORKSHOP_BROWSER_DIR}/setup.sh",
-                                          SETUP_SCRIPT.encode())
+                                          setup_script().encode())
         await workshop.backend.write_file(name, f"{WORKSHOP_BROWSER_DIR}/driver.py",
                                           DRIVER_SCRIPT.encode())
+        await workshop.backend.write_file(name, f"{WORKSHOP_BROWSER_DIR}/chess_move.py",
+                                          chess_code.encode())
         await workshop.backend.write_file(name, f"{WORKSHOP_BROWSER_DIR}/action.json",
                                           json.dumps({**tool_input,
+                                                      "_session": browser_session(scope),
                                                       "_snapshot_chars": WORKSHOP_BROWSER_SNAPSHOT_CHARS}).encode())
-        ready = (await workshop.backend.exists(name, "/etc/.da-browser-ready")
-                 and await workshop.backend.exists(name, f"{WORKSHOP_BROWSER_DIR}/ready"))
+        ready = (await workshop.backend.exists(name, "/etc/.da-browser-ready-v2")
+                 and await workshop.backend.exists(name, f"{WORKSHOP_BROWSER_DIR}/ready-v2"))
         provisioned = not ready
         log = ""
         if provisioned:
@@ -237,7 +476,6 @@ async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
         result = await workshop.run_command(
             scope, f"resident:browser:{channel_id}",
             f"rm -f {WORKSHOP_BROWSER_DIR}/result.json {WORKSHOP_BROWSER_DIR}/screenshot.png; "
-            f"PLAYWRIGHT_BROWSERS_PATH={WORKSHOP_BROWSER_DIR}/browsers "
             f"python3 {WORKSHOP_BROWSER_DIR}/driver.py",
             home_server_id=server_id, home_channel_id=channel_id,
             timeout_s=WORKSHOP_BROWSER_TIMEOUT_S,
@@ -259,8 +497,7 @@ async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
     if provisioned:
         text = "(the browser was set up on this machine first)\n" + text
     if not outcome.get("screenshot"):
-        text = text[:WORKSHOP_BROWSER_SNAPSHOT_CHARS * 2]
-        return text
+        return text[:WORKSHOP_BROWSER_SNAPSHOT_CHARS * 2]
     try:
         image = await workshop.backend.read_file(
             name, f"{WORKSHOP_BROWSER_DIR}/screenshot.png",

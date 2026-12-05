@@ -1498,7 +1498,12 @@ class ReactiveEngine:
                                                             urls_in_text)
                         mentioned = allowed_urls_from_messages(
                             getattr(conversation_state, "messages", []))
-                        mentioned |= urls_in_text(getattr(message, "content", "") or "")
+                        content = getattr(message, "content", "") or ""
+                        mentioned |= urls_in_text(content)
+                        # "play chess on chess.com" has no URL to harvest; the
+                        # browser tool grants both chess hosts from this hint.
+                        if "chess.com" in content.lower():
+                            mentioned.add("https://chess.com/")
                         remaining = WORKSHOP_SCREENSHOTS_PER_TURN - (
                             getattr(loop_result, "screenshots", 0) if loop_result else 0)
                         shot_budget = [remaining]
