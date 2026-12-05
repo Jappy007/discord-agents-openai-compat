@@ -21,6 +21,8 @@ EPISODE_BOOTSTRAP_DAYS = 2          # On first run, skip history older than this
 EPISODE_SEED_TAIL_MESSAGES = 10     # Discord messages kept when a session reseeds
 EPISODE_INDEX_SEED_TAIL = 10        # Episode-index lines inlined into the seed
 EPISODE_DISTILL_MAX_TOKENS = 4000
+EPISODE_TRANSCRIPT_LINE_CHARS = 1500  # one message's text in a distillation prompt
+EPISODE_TRANSCRIPT_MAX_CHARS = 18000  # whole transcript cap (tool results included)
 EPISODE_RETRY_COOLDOWN_MINUTES = 10  # Backoff after a failed distillation
 
 TOOL_STUB_KEEP_TURNS = 3            # Turns whose tool results stay full

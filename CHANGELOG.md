@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `workshop.desktop: browser` prompt teaches all of this.
 
 ### Fixed
+- **Episode distillation survives tool-heavy transcripts.** Tool results used
+  to be repr'd into the distillation prompt as raw browser snapshots, which
+  both inflated the span-mass estimate and made the model return truncated
+  JSON. Transcripts now extract readable text, cap each message and the whole
+  segment, and distillation retries with a shorter prompt before falling back
+  to a placeholder episode that still advances the watermark.
 - **Browser lifecycle is bounded.** Actions are serialized per scope so two
   concurrent calls can't spawn a second daemon, and the workshop closes every
   browser daemon on shutdown before it tears down the proxy, so no Chromium

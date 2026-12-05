@@ -23,10 +23,63 @@ from core.internal_constants import (
     EPISODE_INDEX_SEED_TAIL,
     EPISODE_DISTILL_MAX_TOKENS,
     EPISODE_RETRY_COOLDOWN_MINUTES,
+    EPISODE_TRANSCRIPT_LINE_CHARS,
+    EPISODE_TRANSCRIPT_MAX_CHARS,
 )
 from core.llm_providers.factory import utility_model
 
 logger = logging.getLogger(__name__)
+
+
+def message_text(message) -> str:
+    """Readable text for a stored message, including tool-use turns.
+
+    Tool results are stored as a list of content blocks, not a string; the old
+    f-string repr dumped raw browser snapshots into the transcript and blew up
+    both the span-mass estimate and the distillation response.
+    """
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        parts = []
+        for block in content:
+            if not isinstance(block, dict):
+                parts.append(str(block))
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                parts.append(str(block.get("text") or ""))
+            elif kind == "tool_use":
+                parts.append(f"[tool: {block.get('name') or '?'}]")
+            elif kind == "tool_result":
+                value = block.get("content")
+                parts.append("[tool result] " + (str(value) if isinstance(value, str) else "(structured)"))
+            else:
+                parts.append(f"[{kind or 'content'}]")
+        return "\n".join(parts)
+    return "" if content is None else str(content)
+
+
+def loose_json(text: str):
+    """Best-effort JSON from a model response that may be fenced, padded, or
+    truncated by the token cap. Never raises."""
+    if not text:
+        return None
+    value = text.strip()
+    if value.startswith("```"):
+        value = re.sub(r"^```(?:json)?\s*|\s*```$", "", value).strip()
+    try:
+        return json.loads(value)
+    except (ValueError, TypeError):
+        pass
+    start, end = value.find("{"), value.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            return json.loads(value[start:end + 1])
+        except (ValueError, TypeError):
+            pass
+    return None
 
 
 def segment_open_span(
@@ -57,7 +110,7 @@ def segment_open_span(
     # Pass 1: split on idle gaps and mass
     raw_segments: List[list] = []
     current: list = [messages[0]]
-    current_mass = len(messages[0].content or "") // 4
+    current_mass = len(message_text(messages[0])) // 4
 
     for prev, msg in zip(messages, messages[1:]):
         gap = msg.timestamp - prev.timestamp
@@ -66,7 +119,7 @@ def segment_open_span(
             current = []
             current_mass = 0
         current.append(msg)
-        current_mass += len(msg.content or "") // 4
+        current_mass += len(message_text(msg)) // 4
 
     # The final run: close it if stale or forced, else it is the open tail
     tail: list = []
@@ -377,12 +430,17 @@ class EpisodeManager:
         current_state = await self.memory_manager.read(state_path)
         state_body, index_lines = split_channel_state(current_state)
 
-        transcript = "\n".join(
-            f"[{m.timestamp:%Y-%m-%d %H:%M}] {m.author_name}"
-            f"{' (bot)' if m.is_bot else ''}: {m.content or '[no text]'}"
-            f"{' [attachment]' if m.has_attachments else ''}"
-            for m in segment
-        )
+        lines = []
+        for m in segment:
+            text = message_text(m) or "[no text]"
+            if len(text) > EPISODE_TRANSCRIPT_LINE_CHARS:
+                text = text[:EPISODE_TRANSCRIPT_LINE_CHARS] + " [...]"
+            lines.append(
+                f"[{m.timestamp:%Y-%m-%d %H:%M}] {m.author_name}"
+                f"{' (bot)' if m.is_bot else ''}: {text}"
+                f"{' [attachment]' if m.has_attachments else ''}"
+            )
+        transcript = "\n".join(lines)[:EPISODE_TRANSCRIPT_MAX_CHARS]
 
         user_prompt = f"""<current_channel_state>
 {state_body or "(no state file yet)"}
@@ -394,28 +452,63 @@ class EpisodeManager:
 
 Distill this episode and return the updated channel state per the schema."""
 
-        response = await self.llm.beta.messages.create(
-            model=self.background_model_name or utility_model(self.default_model),
-            max_tokens=EPISODE_DISTILL_MAX_TOKENS,
-            system=DISTILL_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": user_prompt}],
-            output_config={"format": {"type": "json_schema", "schema": EPISODE_SCHEMA}},
-        )
-        # Extract text block - handle missing text gracefully
-        text_block = next((b for b in response.content if b.type == "text"), None)
-        if text_block is None:
-            logger.warning(
-                f"Distillation for channel {channel_id} returned no text block. "
-                f"Response content types: {[b.type for b in response.content]}"
+        # A long or tool-heavy segment can make the model emit truncated JSON.
+        # Keep a short fallback prompt and a safe default record so the
+        # watermark always advances instead of wedging the episode loop.
+        short = transcript[:EPISODE_TRANSCRIPT_MAX_CHARS // 3]
+        prompts = [user_prompt]
+        if short != transcript:
+            prompts.append(
+                user_prompt.replace(transcript, short) +
+                "\n\nReturn ONLY a compact JSON object. Do not quote or echo the transcript."
             )
-            # Return a minimal episode so the watermark advances and the loop continues
-            return {
-                "title": "Untitled Episode",
-                "slug": "untitled-episode",
-                "index_hook": "No content available",
-            }
 
-        data = json.loads(text_block.text)
+        defaults = {
+            "title": "Untitled Episode",
+            "slug": "untitled-episode",
+            "summary_markdown": "(no summary available)",
+            "participants": [],
+            "standing_facts": [],
+            "settled_questions": [],
+            "used_jokes": [],
+            "open_threads": [],
+            "artifacts": [],
+            "index_hook": "No content available",
+        }
+        data = None
+        for attempt, prompt in enumerate(prompts):
+            response = await self.llm.beta.messages.create(
+                model=self.background_model_name or utility_model(self.default_model),
+                max_tokens=EPISODE_DISTILL_MAX_TOKENS,
+                system=DISTILL_SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": prompt}],
+                output_config={"format": {"type": "json_schema", "schema": EPISODE_SCHEMA}},
+            )
+            text_block = next((b for b in response.content if b.type == "text"), None)
+            if text_block is None:
+                logger.warning(
+                    f"Distillation for channel {channel_id} returned no text block "
+                    f"(attempt {attempt + 1}): {[b.type for b in response.content]}"
+                )
+                continue
+            parsed = loose_json(text_block.text)
+            if isinstance(parsed, dict):
+                data = {**defaults, **parsed}
+                for key in ("participants", "standing_facts", "settled_questions",
+                            "used_jokes", "open_threads", "artifacts"):
+                    if not isinstance(data.get(key), list):
+                        data[key] = []
+                break
+            logger.warning(
+                f"Distillation for channel {channel_id} returned unparseable JSON "
+                f"(attempt {attempt + 1}); "
+                f"{'retrying with a shorter transcript' if attempt == 0 else 'using a placeholder episode'}"
+            )
+
+        if data is None:
+            # The caller has already marked this segment consumed; a placeholder
+            # keeps the index honest and lets later episodes distill normally.
+            return defaults
 
         # Episode file - filename keyed by range-start ID (idempotent overwrite)
         slug = re.sub(r"[^a-z0-9-]", "", data["slug"].lower().replace(" ", "-"))[:40] or "episode"
