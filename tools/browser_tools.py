@@ -7,12 +7,15 @@ browser start. `snapshot` reads a compact accessibility tree with `@eN` refs;
 `batch` runs a whole sequence in one call, which is what makes a live chess game
 possible — one model decision per move instead of one per click.
 """
+import asyncio
 import base64
 import hashlib
 import ipaddress
 import json
+import logging
 import pathlib
 import re
+import weakref
 from urllib.parse import urlparse
 
 from core.internal_constants import (
@@ -35,6 +38,41 @@ ACTIONS = ("open", "navigate", "click", "type", "press", "snapshot",
            "screenshot", "back", "batch", "eval", "chess_move")
 
 _SESSION_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
+_logger = logging.getLogger(__name__)
+
+# One action at a time per scope: two concurrent first commands could spawn
+# two daemons (and therefore two browsers) for the same session.
+_BROWSER_LOCKS: dict[str, asyncio.Lock] = {}
+_BROWSER_LIVE = weakref.WeakKeyDictionary()   # workshop -> scope key -> (scope, server, channel)
+
+
+def _browser_lock(scope_key: str) -> asyncio.Lock:
+    return _BROWSER_LOCKS.setdefault(scope_key, asyncio.Lock())
+
+
+def _remember_browser(workshop, scope, server_id, channel_id) -> None:
+    """Track scopes with a resident browser and register one teardown per
+    workshop, so shutdown can close the daemon before the proxy goes away."""
+    if not getattr(workshop, "_browser_cleanup_registered", False):
+        workshop._browser_cleanup_registered = True
+        workshop.register_cleanup(lambda: _close_browsers(workshop))
+    _BROWSER_LIVE.setdefault(workshop, {})[scope.key] = (scope, server_id, channel_id)
+
+
+async def _close_browsers(workshop) -> None:
+    for key, (scope, server_id, channel_id) in list(_BROWSER_LIVE.get(workshop, {}).items()):
+        try:
+            name = await workshop.sandbox(scope)
+            if not await workshop.backend.exists(name, f"{WORKSHOP_BROWSER_DIR}/agent-browser"):
+                continue
+            await workshop.run_command(
+                scope, f"resident:browser:{scope.id}",
+                f"{WORKSHOP_BROWSER_DIR}/agent-browser close --all >/dev/null 2>&1 || true",
+                home_server_id=server_id, home_channel_id=channel_id,
+                timeout_s=30, ceiling_s=30)
+            _logger.info(f"closed the browser daemon for {key}")
+        except Exception as exc:
+            _logger.warning(f"couldn't close the browser for {key}: {exc}")
 
 
 BROWSER_TOOL = {
@@ -262,6 +300,34 @@ def as_text(data, raw, limit):
     return json.dumps(data, ensure_ascii=False)[:limit]
 
 
+# Chess.com pulls in well over a hundred ad/tracker hosts on every load. On a
+# small VM that turns one page view into a minute of network work and a wall of
+# proxy log lines. Routes are installed before the first navigation of a fresh
+# daemon; chess.com's own APIs, Cloudflare and login stay reachable.
+AD_HOSTS = (
+    "doubleclick.net", "googlesyndication.com", "adtrafficquality.google",
+    "aditude.io", "rubiconproject.com", "criteo.com", "openx.net",
+    "smartadserver.com", "pubmatic.com", "quantserve.com", "quantcount.com",
+    "vidazoo.com", "btloader.com", "amazon-adsystem.com", "bidswitch.net",
+    "adnxs.com", "casalemedia.com", "indexww.com", "3lift.com", "cootlogix.com",
+    "adform.net", "stackadapt.com", "everesttech.net", "id5-sync.com",
+    "sharethrough.com", "33across.com", "sentry.io", "disqus.com",
+)
+
+
+def ensure_routes(argv, session):
+    marker = BASE / "routes-ready"
+    try:
+        if marker.read_text().strip() == session:
+            return
+    except OSError:
+        pass
+    run(argv + ["open"])   # launch at about:blank so routes precede navigation
+    for host in AD_HOSTS:
+        run(argv + ["network", "route", f"**/*{host}/**", "--abort"])
+    marker.write_text(session)
+
+
 BOARD_JS = r"""(() => {
   const b = document.querySelector('cg-board');
   const cls = (b ? b.className : '') + ' ' + (b && b.parentElement ? b.parentElement.className : '');
@@ -324,14 +390,30 @@ def main():
     limit = int(action.get("_snapshot_chars", 6000)) * 2
     name = (action.get("action") or "").strip()
     argv = base(action)
+    session = action.get("_session") or "da-browser-default"
     screenshot = False
     try:
+        ensure_routes(argv, session)
         if name in ("open", "navigate"):
             url = (action.get("url") or "").strip()
             if urlparse(url).scheme not in ("http", "https"):
                 raise ValueError("open/navigate needs an http(s) URL")
-            run(argv + ["open", url])
-            detail = "opened"
+            prior = {}
+            try:
+                prior = json.loads(STATE.read_text()) if STATE.exists() else {}
+            except ValueError:
+                pass
+            # `open` is idempotent: a model that repeats it gets a fresh look
+            # at the page instead of a reload that restarts every ad request.
+            # `navigate` is the explicit way to reload the same URL.
+            already = name == "open" and str(prior.get("url") or "").rstrip("/") == url.rstrip("/")
+            if not already:
+                run(argv + ["open", url])
+            code, data, raw = run(argv + ["snapshot", "-i"])
+            lead = ("Already open — I did not reload: re-opening cannot change the page. "
+                    "Act on what you see with `chess_move`, `click` or `batch`."
+                    if already else "opened")
+            detail = lead + "\n" + as_text(data, raw, limit)
         elif name == "snapshot":
             code, data, raw = run(argv + ["snapshot", "-i"])
             detail = as_text(data, raw, limit)
@@ -394,6 +476,7 @@ def main():
         url = as_text(data, raw, 512).strip()
         code, data, raw = run(argv + ["get", "title"])
         title = as_text(data, raw, 512).strip()
+        STATE.write_text(json.dumps({"url": url, "title": title}))
         RESULT.write_text(json.dumps({
             "ok": True,
             "text": f"URL: {url}\nTitle: {title}\n{detail}",
@@ -411,11 +494,10 @@ main()
 '''
 
 
-async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
-                      parent_id=None, is_thread=False, user_urls=None,
-                      screenshot_budget=None) -> dict | str:
-    """Run one browser action. Returns a structured dict for screenshots
-    (reused by the tool-result image path) or plain text for everything else."""
+async def _run_browser_locked(workshop, tool_input: dict, *, server_id, channel_id,
+                              parent_id=None, is_thread=False, user_urls=None,
+                              screenshot_budget=None) -> dict | str:
+    """Run one browser action while holding the scope's browser lock."""
     action = (tool_input.get("action") or "").strip()
     if action not in ACTIONS:
         return f"Error: browser action must be one of {', '.join(ACTIONS)}."
@@ -435,6 +517,7 @@ async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
 
     scope = workshop.scope_for_turn(server_id, channel_id, parent_id=parent_id,
                                     is_thread=is_thread)
+    _remember_browser(workshop, scope, server_id, channel_id)
     name = await workshop.sandbox(scope)
 
     # A host a person mentioned in this conversation gets a short-lived grant;
@@ -488,6 +571,8 @@ async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
                     home_server_id=server_id, home_channel_id=channel_id,
                     timeout_s=30, ceiling_s=30)
             await workshop.backend.write_file(name, marker, fingerprint.encode())
+            # Routes belong to that daemon; make the next action reinstall them.
+            await workshop.backend.write_file(name, f"{WORKSHOP_BROWSER_DIR}/routes-ready", b"")
 
         ready = (await workshop.backend.exists(name, "/etc/.da-browser-ready-v2")
                  and await workshop.backend.exists(name, f"{WORKSHOP_BROWSER_DIR}/ready-v2"))
@@ -537,3 +622,34 @@ async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
     return {"text": text, "file_data": {"method": "base64",
                                         "media_type": "image/png",
                                         "data": base64.b64encode(image).decode()}}
+
+
+async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
+                      parent_id=None, is_thread=False, user_urls=None,
+                      screenshot_budget=None) -> dict | str:
+    """Public entry point: validate cheaply, then serialize actions per scope
+    so at most one browser daemon exists for a scope at any time."""
+    action = (tool_input.get("action") or "").strip()
+    if action not in ACTIONS:
+        return f"Error: browser action must be one of {', '.join(ACTIONS)}."
+    if action == "screenshot" and not take_shot(screenshot_budget):
+        return shot_budget_message()
+    if action == "batch":
+        commands = tool_input.get("commands")
+        if not isinstance(commands, list) or not commands:
+            return "Error: batch needs a non-empty `commands` array."
+        for command in commands:
+            if not (isinstance(command, str) or
+                    (isinstance(command, list) and command and
+                     all(isinstance(part, str) for part in command))):
+                return "Error: each batch command must be a string or an array of strings."
+    if action == "eval" and not isinstance(tool_input.get("script"), str):
+        return "Error: eval needs a `script` string."
+
+    scope = workshop.scope_for_turn(server_id, channel_id, parent_id=parent_id,
+                                    is_thread=is_thread)
+    async with _browser_lock(scope.key):
+        return await _run_browser_locked(
+            workshop, tool_input, server_id=server_id, channel_id=channel_id,
+            parent_id=parent_id, is_thread=is_thread, user_urls=user_urls,
+            screenshot_budget=screenshot_budget)

@@ -67,6 +67,18 @@ Spike JS for step 2:
 })()
 ```
 
+## Two behaviours worth knowing
+
+- **`open` is idempotent.** Calling it again with the same URL doesn't reload
+  the page — it returns a snapshot and tells the model to act instead. Use
+  `navigate` when you really want a reload. This prevents a model that keeps
+  re-opening chess.com from restarting the whole page (and all its ad
+  requests) every turn.
+- **Ad/tracker routes are installed before the first navigation** of each
+  daemon. They cut the flood of `egress allowed ... doubleclick.net` style log
+  lines and make page loads much faster on a small host. Chess.com's own APIs,
+  Cloudflare and Google sign-in are not blocked.
+
 ## Troubleshooting
 
 `egress refused CONNECT www.chess.com:443: no valid credential` means Chrome
@@ -78,11 +90,22 @@ persists after a bot restart, ask the bot for a `browser open` action (not a
 bare bash command) — that's the path that performs the check — and make sure
 chess.com was mentioned in the conversation so the grant is minted.
 
+If the bot opens chess.com but never plays, post the **exact game URL** in
+Discord. It gives the model a concrete destination and grants that host, instead
+of leaving it to navigate the homepage and try to create an invite through the
+UI. Discord replies arrive at the end of a turn, so a turn stuck in a tool loop
+produces no message at all — the repeated-call warning in the log is the sign
+to look for.
+
 ## Notes
 
 - Each scope gets its own agent-browser session, so two channels never share a
-  board. The profile lives at `/workspace/.browser/profile`; logins survive
-  restarts and the daemon has no idle timeout.
+  board, cookies or proxy grant. Actions in one scope are serialized, so only
+  one daemon (one browser) can exist for it at a time. When the bot shuts down,
+  the workshop closes every browser daemon before it tears down the proxy —
+  no orphaned browsers are left behind. The profile lives at
+  `/workspace/.browser/profile`; logins survive restarts and the daemon has no
+  idle timeout.
 - `chess.com` is granted to the scope when someone mentions it, even without a
   full URL. The workshop proxy still checks public IP, port 443 and SNI.
 - Promotions currently need a manual confirmation in the dialog that appears.

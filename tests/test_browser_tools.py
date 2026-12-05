@@ -12,8 +12,8 @@ from core.workshop.jobs import JobStore
 from core.workshop.scopes import Scope
 from core.workshop.service import Workshop
 from core.workshop.state import WorkshopState
-from tools.browser_tools import (BROWSER_TOOL, CHESS_HOSTS, browser_session, desktop_enabled,
-                                 run_browser, setup_script, url_host)
+from tools.browser_tools import (BROWSER_TOOL, CHESS_HOSTS, _browser_lock, browser_session,
+                                 desktop_enabled, run_browser, setup_script, url_host)
 
 
 def make_config(**workshop):
@@ -52,6 +52,7 @@ def test_browser_session_is_stable_and_sanitized():
     from core.workshop.scopes import Scope
     assert browser_session(Scope("server", "123")) == "da-browser-server-123"
     assert browser_session(Scope("dm", "a/b c")) == "da-browser-dm-a-b-c"
+    assert _browser_lock("server:1") is _browser_lock("server:1")
 
 
 def test_setup_script_pins_the_arm64_binary():
@@ -177,6 +178,17 @@ async def test_chess_com_mention_grants_both_hosts(workshop):
     await run_browser(workshop, {"action": "snapshot", "text": "let's play on chess.com"},
                       server_id="1", channel_id="2")
     assert CHESS_HOSTS <= workshop._live_grants(scope.key)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_the_browser(workshop):
+    name = await workshop.sandbox(Scope("server", "1"))
+    sandbox = workshop.backend.sandboxes[name]
+    sandbox.write("/workspace/.browser/agent-browser", b"binary")
+    await run_browser(workshop, {"action": "snapshot"}, server_id="1", channel_id="2")
+    before = len(sandbox.execs)
+    await workshop.close()
+    assert any("close --all" in argv[-1] for argv, _, _ in sandbox.execs[before:])
 
 
 @pytest.mark.asyncio

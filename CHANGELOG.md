@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `workshop.desktop: browser` prompt teaches all of this.
 
 ### Fixed
+- **Browser lifecycle is bounded.** Actions are serialized per scope so two
+  concurrent calls can't spawn a second daemon, and the workshop closes every
+  browser daemon on shutdown before it tears down the proxy, so no Chromium
+  processes are left behind.
 - **The resident browser no longer sends retired proxy credentials.** The
   workshop rotates every scope's credential at startup, which used to leave
   the warm browser daemon holding the old one and every CONNECT failing with

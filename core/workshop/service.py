@@ -20,7 +20,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 
 from core.internal_constants import (
     WORKSHOP_BACKGROUND_PER_SCOPE,
@@ -209,6 +209,9 @@ class Workshop:
         self._carried: Dict[str, set] = {}
         self._started_at = ""
         self.on_background: Optional[Callable[[JobRecord], None]] = None   # the job watcher
+        # Tools that leave resident processes in a sandbox register a teardown
+        # here. It runs before the proxy closes, while commands can still run.
+        self._cleanups: List[Callable[[], Awaitable[None]]] = []
 
     # --- where and whether ---------------------------------------------------
 
@@ -306,9 +309,19 @@ class Workshop:
         self.state.keep_retired(self._carried)
         self._template_task = asyncio.ensure_future(self._ensure_template())
 
+    def register_cleanup(self, fn: Callable[[], Awaitable[None]]) -> None:
+        """A tool with a resident process (currently only the browser daemon)
+        gets a chance to close it cleanly when the workshop shuts down."""
+        self._cleanups.append(fn)
+
     async def close(self) -> None:
         if self._template_task and not self._template_task.done():
             self._template_task.cancel()
+        for cleanup in list(self._cleanups):
+            try:
+                await cleanup()
+            except Exception as e:
+                logger.error(f"workshop cleanup failed: {e}")
         await self.proxy.close()
 
     def template_fingerprint(self) -> str:
