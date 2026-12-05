@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   screenshot), and dispatching the clicks through `batch`. The
   `workshop.desktop: browser` prompt teaches all of this.
 
+### Fixed
+- **The resident browser no longer sends retired proxy credentials.** The
+  workshop rotates every scope's credential at startup, which used to leave
+  the warm browser daemon holding the old one and every CONNECT failing with
+  `no valid credential`. Each browser action now fingerprints the current
+  credential (in `/workspace`, never the password itself) and closes the stale
+  daemon before the next command starts a fresh one.
+
 ### Changed
 - **OpenAI-compatible endpoints are now the only provider.** The native
   Anthropic client and every feature that only existed as an Anthropic

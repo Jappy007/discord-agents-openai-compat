@@ -8,6 +8,7 @@ browser start. `snapshot` reads a compact accessibility tree with `@eN` refs;
 possible — one model decision per move instead of one per click.
 """
 import base64
+import hashlib
 import ipaddress
 import json
 import pathlib
@@ -160,7 +161,7 @@ def setup_script() -> str:
 # Written once into /workspace/.browser/driver.py. Each action is one short
 # CLI call against the daemon; the result.json file-RPC shape is kept so the
 # tool-result image path in reactive_engine needs no changes.
-DRIVER_SCRIPT = r'''import json, pathlib, shlex, subprocess, traceback
+DRIVER_SCRIPT = r'''import json, os, pathlib, shlex, subprocess, traceback
 from urllib.parse import urlparse
 
 BASE = pathlib.Path("/workspace/.browser")
@@ -231,8 +232,14 @@ def base(action):
 
 
 def run(argv, stdin=None, timeout=60):
+    # agent-browser's daemon is spawned by the first CLI call, so the proxy it
+    # launches Chrome with comes from this environment. Use its explicit proxy
+    # variable as well as the standard ones the workshop injects.
+    env = os.environ.copy()
+    if env.get("HTTPS_PROXY") and not env.get("AGENT_BROWSER_PROXY"):
+        env["AGENT_BROWSER_PROXY"] = env["HTTPS_PROXY"]
     proc = subprocess.run(argv, input=stdin, capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=timeout, env=env)
     data = parse_json(proc.stdout)
     raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
     if data is None and not raw:
@@ -459,6 +466,29 @@ async def run_browser(workshop, tool_input: dict, *, server_id, channel_id,
                                           json.dumps({**tool_input,
                                                       "_session": browser_session(scope),
                                                       "_snapshot_chars": WORKSHOP_BROWSER_SNAPSHOT_CHARS}).encode())
+
+        # The workshop retires every scope's proxy credential on startup. A
+        # resident browser daemon from before that restart still sends the old
+        # one, so its CONNECTs get "no valid credential" forever. Fingerprint
+        # the user (never the password) in the persistent volume and close the
+        # stale daemon before the next command spawns a fresh one.
+        cred = workshop.state.credential(scope.key)
+        fingerprint = hashlib.sha256(cred["user"].encode()).hexdigest()[:16]
+        marker = f"{WORKSHOP_BROWSER_DIR}/session-credential"
+        try:
+            current = (await workshop.backend.read_file(name, marker, max_bytes=256)
+                       ).decode("utf-8", "replace").strip()
+        except (FileNotFoundError, ValueError):
+            current = ""
+        if current != fingerprint:
+            if await workshop.backend.exists(name, f"{WORKSHOP_BROWSER_DIR}/agent-browser"):
+                await workshop.run_command(
+                    scope, f"resident:browser:{channel_id}",
+                    f"{WORKSHOP_BROWSER_DIR}/agent-browser close --all >/dev/null 2>&1 || true",
+                    home_server_id=server_id, home_channel_id=channel_id,
+                    timeout_s=30, ceiling_s=30)
+            await workshop.backend.write_file(name, marker, fingerprint.encode())
+
         ready = (await workshop.backend.exists(name, "/etc/.da-browser-ready-v2")
                  and await workshop.backend.exists(name, f"{WORKSHOP_BROWSER_DIR}/ready-v2"))
         provisioned = not ready

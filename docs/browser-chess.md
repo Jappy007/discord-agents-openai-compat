@@ -67,6 +67,17 @@ Spike JS for step 2:
 })()
 ```
 
+## Troubleshooting
+
+`egress refused CONNECT www.chess.com:443: no valid credential` means Chrome
+is still using a proxy credential that was retired on the last workshop
+restart. The browser tool fingerprints the current credential in
+`/workspace/.browser/session-credential` and closes the stale daemon before
+the next action, which makes the next command start a fresh one. If the error
+persists after a bot restart, ask the bot for a `browser open` action (not a
+bare bash command) — that's the path that performs the check — and make sure
+chess.com was mentioned in the conversation so the grant is minted.
+
 ## Notes
 
 - Each scope gets its own agent-browser session, so two channels never share a

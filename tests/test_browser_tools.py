@@ -177,3 +177,15 @@ async def test_chess_com_mention_grants_both_hosts(workshop):
     await run_browser(workshop, {"action": "snapshot", "text": "let's play on chess.com"},
                       server_id="1", channel_id="2")
     assert CHESS_HOSTS <= workshop._live_grants(scope.key)
+
+
+@pytest.mark.asyncio
+async def test_rotated_credential_closes_the_stale_daemon(workshop):
+    name = await workshop.sandbox(Scope("server", "1"))
+    sandbox = workshop.backend.sandboxes[name]
+    sandbox.write("/workspace/.browser/agent-browser", b"binary")
+    sandbox.write("/workspace/.browser/session-credential", b"stale-fingerprint")
+    # Provisioning markers from the scripted runner mean setup is skipped.
+    await run_browser(workshop, {"action": "snapshot"}, server_id="1", channel_id="2")
+    assert any("close --all" in argv[-1] for argv, _, _ in sandbox.execs)
+    assert sandbox.files["/workspace/.browser/session-credential"] != b"stale-fingerprint"
