@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import uuid
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -100,6 +101,10 @@ def summarize_api_error(exc: Exception) -> str:
     status = getattr(exc, "status_code", None)
     body = getattr(exc, "body", None)
     detail = body if isinstance(body, dict) else {}
+    # Some gateways wrap the provider error: {"error": {...}, "id": ...}.
+    nested = detail.get("error")
+    if isinstance(nested, dict):
+        detail = nested
     parts = [f"HTTP {status}" if status is not None else type(exc).__name__]
     for key in ("error_name", "code"):
         if detail.get(key):
@@ -202,6 +207,10 @@ def _image_block_to_openai(block: dict) -> Optional[dict]:
     return None
 
 
+def _new_tool_call_id() -> str:
+    return f"call_{uuid.uuid4().hex[:24]}"
+
+
 def internal_messages_to_openai(system, messages: List[dict]) -> List[dict]:
     openai_messages = []
     system_text = _flatten_text(system)
@@ -213,6 +222,9 @@ def internal_messages_to_openai(system, messages: List[dict]) -> List[dict]:
         content = msg.get("content")
 
         if isinstance(content, str):
+            if not content.strip():
+                logger.debug("Skipping empty %s message in OpenAI request", role)
+                continue
             openai_messages.append({"role": role, "content": content})
             continue
 
@@ -221,17 +233,27 @@ def internal_messages_to_openai(system, messages: List[dict]) -> List[dict]:
             for block in content or []:
                 btype = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
                 if btype == "text":
-                    text_parts.append(block.get("text") if isinstance(block, dict) else block.text)
+                    text = block.get("text") if isinstance(block, dict) else block.text
+                    if isinstance(text, str) and text.strip():
+                        text_parts.append(text)
                 elif btype == "tool_use":
                     name = block.get("name") if isinstance(block, dict) else block.name
                     tool_input = block.get("input") if isinstance(block, dict) else block.input
                     tool_id = block.get("id") if isinstance(block, dict) else block.id
+                    if not tool_id:
+                        tool_id = _new_tool_call_id()
                     tool_calls.append({
-                        "id": tool_id,
+                        "id": str(tool_id),
                         "type": "function",
-                        "function": {"name": name, "arguments": json.dumps(tool_input or {})},
+                        "function": {
+                            "name": str(name or "unknown_tool"),
+                            "arguments": json.dumps(tool_input or {}, default=str),
+                        },
                     })
-            entry: Dict[str, Any] = {"role": "assistant", "content": "\n".join(t for t in text_parts if t) or None}
+            if not text_parts and not tool_calls:
+                logger.debug("Skipping empty assistant message in OpenAI request")
+                continue
+            entry: Dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts) or None}
             if tool_calls:
                 entry["tool_calls"] = tool_calls
             openai_messages.append(entry)
@@ -242,7 +264,9 @@ def internal_messages_to_openai(system, messages: List[dict]) -> List[dict]:
         for block in content or []:
             btype = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
             if btype == "text":
-                text_parts.append(block.get("text") if isinstance(block, dict) else block.text)
+                text = block.get("text") if isinstance(block, dict) else block.text
+                if isinstance(text, str) and text.strip():
+                    text_parts.append(text)
             elif btype == "tool_result":
                 tool_use_id = block.get("tool_use_id")
                 result_text = _tool_result_text(block.get("content"))
@@ -257,12 +281,86 @@ def internal_messages_to_openai(system, messages: List[dict]) -> List[dict]:
         # Tool results must come before any other content in the same turn.
         openai_messages.extend(tool_messages)
         if image_parts:
-            parts = [{"type": "text", "text": t} for t in text_parts if t] + image_parts
+            parts = [{"type": "text", "text": t} for t in text_parts] + image_parts
             openai_messages.append({"role": "user", "content": parts})
         elif text_parts:
-            openai_messages.append({"role": "user", "content": "\n".join(t for t in text_parts if t)})
+            openai_messages.append({"role": "user", "content": "\n".join(text_parts)})
 
-    return openai_messages
+    return _sanitize_openai_messages(openai_messages)
+
+
+def _sanitize_openai_messages(messages: List[dict]) -> List[dict]:
+    """Heal message histories strict gateways reject with a 400.
+
+    A replayed transcript can end up with an assistant ``tool_calls`` message
+    whose matching ``role: "tool"`` entries are missing (e.g. a hallucinated
+    tool name that was never dispatched, a legacy state heal, or a trimmed
+    history). Some gateways validate the whole prefill and reject every later
+    request on the channel - manifesting as periodic scans failing with a
+    non-retryable 400. Never send unpaired tool calls/results, empty turns, or
+    a trailing assistant prefill.
+    """
+    sanitized: List[dict] = []
+    pending: List[str] = []
+
+    def flush_missing() -> None:
+        nonlocal pending
+        for tool_id in pending:
+            sanitized.append({
+                "role": "tool",
+                "tool_call_id": tool_id,
+                "content": "(no result recorded)",
+            })
+            logger.warning(
+                "OpenAI request was missing a tool result for %s - synthesized one",
+                tool_id,
+            )
+        pending = []
+
+    for msg in messages:
+        role = msg.get("role")
+        if role == "tool":
+            tool_id = msg.get("tool_call_id")
+            match = None
+            if tool_id in pending:
+                match = tool_id
+            elif not tool_id and len(pending) == 1:
+                match = pending[0]
+            if match is None:
+                logger.warning("Dropping orphan tool result (%r) from OpenAI request", tool_id)
+                continue
+            pending.remove(match)
+            sanitized.append({**msg, "tool_call_id": match})
+            continue
+
+        flush_missing()
+
+        if role == "assistant":
+            content = msg.get("content")
+            tool_calls = msg.get("tool_calls") or []
+            has_text = isinstance(content, str) and bool(content.strip())
+            if not has_text and not tool_calls:
+                continue
+            pending = [
+                str(tc.get("id") or _new_tool_call_id())
+                for tc in tool_calls
+            ]
+            sanitized.append(msg)
+            continue
+
+        content = msg.get("content")
+        if isinstance(content, str) and not content.strip():
+            continue
+        if isinstance(content, list) and not content:
+            continue
+        sanitized.append(msg)
+
+    flush_missing()
+
+    if sanitized and sanitized[-1].get("role") == "assistant":
+        sanitized.append({"role": "user", "content": "(continue)"})
+
+    return sanitized
 
 
 def internal_tools_to_openai(tools: Optional[List[dict]]) -> List[dict]:
@@ -314,7 +412,10 @@ def _block_from_tool_call(tc) -> SimpleNamespace:
     except (json.JSONDecodeError, TypeError):
         logger.warning("Could not parse tool call arguments as JSON: %r", tc.function.arguments)
         parsed_input = {}
-    return SimpleNamespace(type="tool_use", id=tc.id, name=tc.function.name, input=parsed_input)
+    # Some endpoints omit tool-call ids; an empty id replays as an invalid
+    # tool_call/tool message pair on every later request (400). Give it one.
+    tool_id = getattr(tc, "id", None) or _new_tool_call_id()
+    return SimpleNamespace(type="tool_use", id=tool_id, name=tc.function.name, input=parsed_input)
 
 
 def openai_response_to_internal(completion) -> SimpleNamespace:

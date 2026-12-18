@@ -1450,6 +1450,13 @@ class ReactiveEngine:
                             "tool_use_id": block.id,
                             "content": result
                         })
+                else:
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": "Error: discord tools are not available in this context.",
+                        "is_error": True
+                    })
 
             elif block.name == "repository":
                 if self.repository_manager:
@@ -1725,6 +1732,21 @@ class ReactiveEngine:
                         "content": f"Error executing MCP tool: {str(e)}",
                         "is_error": True
                     })
+
+            else:
+                # Every tool_use MUST get a matching tool_result. A missing
+                # result persists as an assistant tool_calls turn with no
+                # response and 400s every later request on the channel.
+                logger.warning(
+                    f"Model called unknown/unavailable tool '{block.name}' in "
+                    f"channel {channel_id} - returning an error result"
+                )
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": f"Error: unknown or unavailable tool '{block.name}'. No action was taken.",
+                    "is_error": True
+                })
 
         return tool_results, pending_file_blocks
 
