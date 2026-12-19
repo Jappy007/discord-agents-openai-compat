@@ -29,13 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OpenAI-compatible adapter now sanitizes outgoing messages before every
   request: an assistant `tool_calls` turn with a missing tool result gets a
   synthesized result (or is healed from persisted state), orphan tool results
-  and empty turns are dropped, empty tool-call ids are replaced, and a
+  and empty turns are dropped, empty tool-call ids are replaced, duplicate
+  tool-call ids are rewritten consistently across their results, empty tool
+  names are repaired, non-JSON/non-object tool arguments are normalized, and a
   request never ends on an assistant prefill. Unknown/unavailable tool calls
   in the engine now return an error `tool_result` instead of leaving the
   assistant turn unpaired. Gateways that validate the full prompt prefix and
   reject requests with `prefill_validation` (seen on periodic checks after a
-  poisoned channel history) no longer receive invalid transcripts, and
-  error summaries now surface nested gateway codes.
+  poisoned channel history) get a ranked recovery path: rejected requests log
+  a content-free structural summary (size, roles, tool pairing, image counts)
+  and retry without inline images, then with a minimal system + latest-user
+  prefill. When a fallback succeeds, the channel's persisted state is healed to
+  match (`strip_images` or `reset_to_last_user_turn`) so the next turn is not
+  poisoned again. Error summaries now surface nested gateway codes.
 - **Episode distillation survives tool-heavy transcripts.** Tool results used
   to be repr'd into the distillation prompt as raw browser snapshots, which
   both inflated the span-mass estimate and made the model return truncated

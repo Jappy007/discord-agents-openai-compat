@@ -28,6 +28,7 @@ EPISODE_RETRY_COOLDOWN_MINUTES = 10  # Backoff after a failed distillation
 TOOL_STUB_KEEP_TURNS = 3            # Turns whose tool results stay full
 TOOL_STUB_MIN_CHARS = 500           # Results shorter than this are never stubbed
 TOOL_STUB_TEXT = "[tool result cleared at turn boundary - re-run the tool if the information is needed again]"
+IMAGE_OMITTED_TEXT = "[image omitted - image input not supported by this model/endpoint]"
 
 # Minutes to wait after a proactive/follow-up send before judging whether
 # anyone engaged with it (success side of the engagement stats)

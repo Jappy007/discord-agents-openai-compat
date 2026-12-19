@@ -31,6 +31,8 @@ from openai import (
     AsyncOpenAI,
 )
 
+from core.internal_constants import IMAGE_OMITTED_TEXT
+
 logger = logging.getLogger(__name__)
 
 # Transient upstream/gateway failures. Note that 5xx from a CDN such as
@@ -96,15 +98,21 @@ def is_retryable_api_error(exc: Exception) -> bool:
     return isinstance(exc, APIStatusError) and exc.status_code in RETRYABLE_STATUSES
 
 
-def summarize_api_error(exc: Exception) -> str:
-    """Short one-line description of an SDK error (no multi-KB JSON body)."""
-    status = getattr(exc, "status_code", None)
+def _error_detail(exc: Exception) -> dict:
+    """The inner error object from an SDK error/summary, when present."""
     body = getattr(exc, "body", None)
     detail = body if isinstance(body, dict) else {}
     # Some gateways wrap the provider error: {"error": {...}, "id": ...}.
     nested = detail.get("error")
     if isinstance(nested, dict):
         detail = nested
+    return detail
+
+
+def summarize_api_error(exc: Exception) -> str:
+    """Short one-line description of an SDK error (no multi-KB JSON body)."""
+    status = getattr(exc, "status_code", None)
+    detail = _error_detail(exc)
     parts = [f"HTTP {status}" if status is not None else type(exc).__name__]
     for key in ("error_name", "code"):
         if detail.get(key):
@@ -113,6 +121,116 @@ def summarize_api_error(exc: Exception) -> str:
     if detail.get("ray_id"):
         parts.append(f"ray {detail['ray_id']}")
     return ", ".join(parts)
+
+
+# 400 bodies that mean "the submitted conversation/tool framing failed a
+# strict gateway validator" rather than a transient failure. Some hosted
+# gateways (notably WorkBuddy/CodeBuddy-style proxies and the hosted
+# TokenRouter endpoint's `prefill_validation` code) use these phrasings.
+_VALIDATION_400_HINTS = (
+    "prefill_validation",
+    "invalid request parameters",
+    "rejected the request parameters",
+    "rejected by the model provider",
+    "tool calls and tool results do not match",
+    "11133",
+    "11148",
+)
+
+
+def is_request_validation_error(exc: Exception) -> bool:
+    """Whether a 400 looks like a request/prefill validation rejection."""
+    if not isinstance(exc, APIStatusError) or exc.status_code != 400:
+        return False
+    detail = _error_detail(exc)
+    haystack = " ".join(str(part) for part in (
+        detail.get("code"),
+        detail.get("type"),
+        detail.get("message"),
+        getattr(exc, "body", None),
+        str(exc),
+    ) if part).lower()
+    return any(hint in haystack for hint in _VALIDATION_400_HINTS)
+
+
+def describe_request(request: dict) -> str:
+    """Compact structural summary of an outgoing request for 400 diagnostics.
+
+    Logs sizes, roles, tool-call pairing shape and image counts only -
+    never message text, tool arguments or base64 payloads.
+    """
+    messages = request.get("messages") or []
+    role_counts: Dict[str, int] = {}
+    total_chars = 0
+    image_count = 0
+    image_bytes = 0
+    tool_call_count = 0
+    call_ids: List[str] = []
+    tail: List[str] = []
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "?"))
+        role_counts[role] = role_counts.get(role, 0) + 1
+        label = [role]
+        content = msg.get("content")
+        if isinstance(content, str):
+            total_chars += len(content)
+            label.append(f"str({len(content)})")
+        elif isinstance(content, list):
+            part_types = []
+            for part in content:
+                if not isinstance(part, dict):
+                    part_types.append(type(part).__name__)
+                    continue
+                ptype = str(part.get("type", "?"))
+                part_types.append(ptype)
+                if ptype == "text":
+                    total_chars += len(str(part.get("text", "")))
+                elif ptype in ("image_url", "image"):
+                    image_count += 1
+                    image = part.get("image_url") or part.get("source") or {}
+                    if isinstance(image, dict):
+                        url = image.get("url")
+                        data = image.get("data")
+                        if isinstance(url, str) and url.startswith("data:"):
+                            image_bytes += len(url)
+                        elif isinstance(data, str):
+                            image_bytes += len(data)
+                else:
+                    total_chars += len(json.dumps(part, default=str))
+            label.append("list[" + ",".join(part_types) + "]")
+        elif content is not None:
+            total_chars += len(str(content))
+            label.append(type(content).__name__)
+        else:
+            label.append("empty")
+
+        tool_calls = msg.get("tool_calls") or []
+        if tool_calls:
+            tool_call_count += len(tool_calls)
+            for tc in tool_calls:
+                if isinstance(tc, dict):
+                    tid = tc.get("id")
+                    call_ids.append(str(tid) if tid else "")
+            label.append(f"tool_calls={len(tool_calls)}")
+        if role == "tool":
+            tid = msg.get("tool_call_id")
+            label.append(f"result_for={tid or '<empty>'}")
+        tail.append(":".join(label))
+
+    duplicate_ids = len(call_ids) - len(set(i for i in call_ids if i))
+    empty_ids = sum(1 for i in call_ids if not i)
+    return (
+        f"model={request.get('model')!r} max_tokens={request.get('max_tokens')} "
+        f"messages={len(messages)} roles={role_counts} "
+        f"tools={len(request.get('tools') or [])} chars={total_chars} "
+        f"est_tokens~={total_chars // 4} images={image_count} "
+        f"image_b64_bytes={image_bytes} tool_calls={tool_call_count} "
+        f"duplicate_tool_call_ids={duplicate_ids} empty_tool_call_ids={empty_ids} "
+        f"tail=[{' > '.join(tail[-5:])}]"
+    )
 
 
 def _retry_delay(exc: Exception, policy: RetryPolicy) -> float:
@@ -135,17 +253,22 @@ def _retry_delay(exc: Exception, policy: RetryPolicy) -> float:
     return DEFAULT_COOLDOWN_SECONDS
 
 
-async def _create_completion(client: AsyncOpenAI, policy: RetryPolicy, request: dict):
-    """Send one chat completion, retrying only transient failures.
+async def _request_completion(client: AsyncOpenAI, policy: RetryPolicy, request: dict):
+    """One request with transient-failure retries.
 
-    Retrying here - rather than around the whole tool loop - means tool calls
-    already executed in earlier loop iterations are never run a second time.
+    On a final non-retryable HTTP 400, logs a content-free structural summary
+    of the request so a poisoned history can be diagnosed from production logs.
     """
     for attempt in range(policy.max_retries + 1):
         try:
             return await client.chat.completions.create(**request)
         except (APIStatusError, APIConnectionError, APITimeoutError) as exc:
             if not is_retryable_api_error(exc) or attempt >= policy.max_retries:
+                if isinstance(exc, APIStatusError) and exc.status_code == 400:
+                    logger.error(
+                        "Model request rejected (%s); request=%s",
+                        summarize_api_error(exc), describe_request(request),
+                    )
                 raise
             delay = _retry_delay(exc, policy)
             logger.warning(
@@ -153,6 +276,110 @@ async def _create_completion(client: AsyncOpenAI, policy: RetryPolicy, request: 
                 summarize_api_error(exc), attempt + 1, policy.max_retries, delay,
             )
             await asyncio.sleep(delay)
+
+
+def _replace_images_in_content(content):
+    """Replace image_url parts with a text placeholder; returns (content, count)."""
+    if not isinstance(content, list):
+        return content, 0
+    replaced = 0
+    new_parts = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
+            new_parts.append({"type": "text", "text": IMAGE_OMITTED_TEXT})
+            replaced += 1
+        else:
+            new_parts.append(part)
+    return new_parts, replaced
+
+
+def _strip_images_from_request(request: dict):
+    """Return (request without inline images, number of images removed)."""
+    new_messages = []
+    removed = 0
+    for msg in request.get("messages") or []:
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            new_content, count = _replace_images_in_content(msg["content"])
+            if count:
+                removed += count
+                msg = {**msg, "content": new_content}
+        new_messages.append(msg)
+    return {**request, "messages": new_messages}, removed
+
+
+def _minimal_prefill_request(request: dict) -> Optional[dict]:
+    """System messages + the latest user turn, with any images omitted."""
+    messages = request.get("messages") or []
+    system_messages = [
+        m for m in messages
+        if isinstance(m, dict) and m.get("role") in ("system", "developer")
+    ]
+    last_user = None
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            last_user = msg
+            break
+    if last_user is None:
+        return None
+    trimmed = system_messages + [last_user]
+    stripped, _ = _strip_images_from_request({"messages": trimmed})
+    return {**request, "messages": stripped["messages"]}
+
+
+async def _create_completion_with_recovery(client: AsyncOpenAI, policy: RetryPolicy, request: dict):
+    """Send a request, falling back on request/prefill validation 400s.
+
+    Strict gateways can reject a whole history for reasons remote to the
+    current turn (an old inline image, an oversized/poisoned flushed prefix).
+    Retrying the identical body is pointless, so on a validation 400 we try
+    progressively minimal requests: first without inline images, then with
+    only the system prompt and latest user turn.
+
+    Returns ``(completion, recovered_via)`` where ``recovered_via`` is None,
+    ``"strip_images"``, or ``"minimal_prefill"``.
+    """
+    try:
+        return await _request_completion(client, policy, request), None
+    except (APIStatusError, APIConnectionError, APITimeoutError) as exc:
+        if not is_request_validation_error(exc):
+            raise
+        current_error = exc
+
+    stripped_request, removed = _strip_images_from_request(request)
+    if removed:
+        logger.warning(
+            "Model rejected request as prefill_validation; retrying without %d image(s)",
+            removed,
+        )
+        try:
+            return await _request_completion(client, policy, stripped_request), "strip_images"
+        except (APIStatusError, APIConnectionError, APITimeoutError) as exc:
+            if not is_request_validation_error(exc):
+                raise
+            current_error = exc
+
+    minimal_request = _minimal_prefill_request(request)
+    if (minimal_request is not None
+            and minimal_request.get("messages") != request.get("messages")):
+        logger.warning(
+            "Model rejected request as prefill_validation; retrying with minimal "
+            "prefill (%d message(s))",
+            len(minimal_request["messages"]),
+        )
+        try:
+            return await _request_completion(client, policy, minimal_request), "minimal_prefill"
+        except (APIStatusError, APIConnectionError, APITimeoutError) as exc:
+            if not is_request_validation_error(exc):
+                raise
+            current_error = exc
+
+    raise current_error
+
+
+async def _create_completion(client: AsyncOpenAI, policy: RetryPolicy, request: dict):
+    """Backward-compatible helper returning just the completion object."""
+    completion, _ = await _create_completion_with_recovery(client, policy, request)
+    return completion
 
 
 # ---------------------------------------------------------------------------
@@ -289,63 +516,146 @@ def internal_messages_to_openai(system, messages: List[dict]) -> List[dict]:
     return _sanitize_openai_messages(openai_messages)
 
 
+def _normalize_tool_arguments(arguments) -> str:
+    """Return a JSON-object argument string, repairing invalid/non-object input."""
+    if isinstance(arguments, str):
+        raw = arguments
+    elif arguments is None:
+        return "{}"
+    else:
+        try:
+            raw = json.dumps(arguments, default=str)
+        except (TypeError, ValueError):
+            raw = "{}"
+    try:
+        parsed = json.loads(raw) if raw.strip() else {}
+    except (TypeError, json.JSONDecodeError):
+        logger.warning("Repairing non-JSON tool call arguments in OpenAI request")
+        return "{}"
+    if not isinstance(parsed, dict):
+        logger.warning("Repairing non-object tool call arguments in OpenAI request")
+        return "{}"
+    return json.dumps(parsed, default=str)
+
+
 def _sanitize_openai_messages(messages: List[dict]) -> List[dict]:
     """Heal message histories strict gateways reject with a 400.
 
     A replayed transcript can end up with an assistant ``tool_calls`` message
     whose matching ``role: "tool"`` entries are missing (e.g. a hallucinated
     tool name that was never dispatched, a legacy state heal, or a trimmed
-    history). Some gateways validate the whole prefill and reject every later
-    request on the channel - manifesting as periodic scans failing with a
-    non-retryable 400. Never send unpaired tool calls/results, empty turns, or
-    a trailing assistant prefill.
+    history), duplicate/empty tool-call ids, or non-object arguments. Some
+    gateways validate the whole prefill and reject every later request on the
+    channel - manifesting as periodic scans failing with a non-retryable 400.
+    Never send unpaired/duplicate tool calls or results, empty names or
+    arguments, empty turns, or a trailing assistant prefill.
     """
     sanitized: List[dict] = []
-    pending: List[str] = []
+    pending: List[tuple] = []  # (original id, rewritten/final id)
+    used_ids = set()
+
+    def new_unique_id() -> str:
+        while True:
+            candidate = _new_tool_call_id()
+            if candidate not in used_ids:
+                used_ids.add(candidate)
+                return candidate
 
     def flush_missing() -> None:
         nonlocal pending
-        for tool_id in pending:
+        for _original_id, effective_id in pending:
             sanitized.append({
                 "role": "tool",
-                "tool_call_id": tool_id,
+                "tool_call_id": effective_id,
                 "content": "(no result recorded)",
             })
             logger.warning(
                 "OpenAI request was missing a tool result for %s - synthesized one",
-                tool_id,
+                effective_id,
             )
         pending = []
 
     for msg in messages:
         role = msg.get("role")
         if role == "tool":
-            tool_id = msg.get("tool_call_id")
-            match = None
-            if tool_id in pending:
-                match = tool_id
-            elif not tool_id and len(pending) == 1:
-                match = pending[0]
-            if match is None:
-                logger.warning("Dropping orphan tool result (%r) from OpenAI request", tool_id)
+            raw_id = msg.get("tool_call_id")
+            original_key = str(raw_id) if raw_id else ""
+            match_idx = None
+            for idx, (original_id, _effective_id) in enumerate(pending):
+                if original_id == original_key:
+                    match_idx = idx
+                    break
+            if match_idx is None and not original_key and len(pending) == 1:
+                match_idx = 0
+            if match_idx is None:
+                logger.warning("Dropping orphan tool result (%r) from OpenAI request", raw_id)
                 continue
-            pending.remove(match)
-            sanitized.append({**msg, "tool_call_id": match})
+            _original_id, effective_id = pending.pop(match_idx)
+            content = msg.get("content")
+            if not isinstance(content, str):
+                content = "" if content is None else json.dumps(content, default=str)
+            if not content.strip():
+                content = "(empty result)"
+            sanitized.append({
+                "role": "tool",
+                "tool_call_id": effective_id,
+                "content": content,
+            })
             continue
 
         flush_missing()
 
         if role == "assistant":
             content = msg.get("content")
-            tool_calls = msg.get("tool_calls") or []
+            raw_tool_calls = msg.get("tool_calls") or []
+            normalized_calls = []
+            new_pending = []
+            for tc in raw_tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                raw_id = tc.get("id")
+                original_id = str(raw_id) if raw_id else ""
+                if original_id and original_id not in used_ids:
+                    effective_id = original_id
+                    used_ids.add(effective_id)
+                else:
+                    effective_id = new_unique_id()
+                if not original_id:
+                    logger.warning(
+                        "OpenAI request had a tool call without an id - assigned %s",
+                        effective_id,
+                    )
+                elif original_id != effective_id:
+                    logger.warning(
+                        "OpenAI request had duplicate tool call id %s - assigned %s",
+                        original_id, effective_id,
+                    )
+                function = tc.get("function")
+                if not isinstance(function, dict):
+                    function = {}
+                name = function.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    name = "unknown_tool"
+                normalized_calls.append({
+                    "id": effective_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": _normalize_tool_arguments(function.get("arguments")),
+                    },
+                })
+                new_pending.append((original_id, effective_id))
+
             has_text = isinstance(content, str) and bool(content.strip())
-            if not has_text and not tool_calls:
+            if not has_text and not normalized_calls:
                 continue
-            pending = [
-                str(tc.get("id") or _new_tool_call_id())
-                for tc in tool_calls
-            ]
-            sanitized.append(msg)
+            entry: Dict[str, Any] = {"role": "assistant", "content": content if has_text else None}
+            if normalized_calls:
+                entry["tool_calls"] = normalized_calls
+                pending = new_pending
+            else:
+                pending = []
+            sanitized.append(entry)
             continue
 
         content = msg.get("content")
@@ -466,8 +776,11 @@ class _FinalMessageStream:
         return False
 
     async def get_final_message(self):
-        completion = await _create_completion(self._client, self._policy, self._request)
-        return openai_response_to_internal(completion)
+        completion, recovery = await _create_completion_with_recovery(
+            self._client, self._policy, self._request)
+        response = openai_response_to_internal(completion)
+        response.recovered_via = recovery
+        return response
 
 
 class _MessagesNamespace:
@@ -510,9 +823,11 @@ class _MessagesNamespace:
         return _FinalMessageStream(self._client, self._build_request(**api_params), self._policy)
 
     async def create(self, **api_params):
-        completion = await _create_completion(
+        completion, recovery = await _create_completion_with_recovery(
             self._client, self._policy, self._build_request(**api_params))
-        return openai_response_to_internal(completion)
+        response = openai_response_to_internal(completion)
+        response.recovered_via = recovery
+        return response
 
 
 class _Beta:

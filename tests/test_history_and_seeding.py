@@ -111,3 +111,62 @@ def test_silent_forms_only_match_whole_tags():
         assert SILENT_FORMS.fullmatch(text.strip())
     for text in ("<silent/> but here is more", "not silent", "<silent>text</silent>"):
         assert not SILENT_FORMS.fullmatch(text.strip())
+
+
+def test_strip_images_replaces_top_level_and_nested_blocks():
+    from core.internal_constants import IMAGE_OMITTED_TEXT
+
+    state = ConversationState("c1", max_messages=10)
+    state.add_message("user", [
+        {"type": "text", "text": "look"},
+        {"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": "AAAA",
+        }},
+    ], attachment_ids=["a1"], discord_id="1")
+    state.add_tool_use_and_results(
+        [{"type": "tool_use", "id": "call_1", "name": "get_attachment", "input": {}}],
+        [{"type": "tool_result", "tool_use_id": "call_1", "content": [
+            {"type": "text", "text": "file"},
+            {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": "BBBB",
+            }},
+        ]}],
+    )
+
+    assert state.strip_images() == 2
+    assert state.strip_images() == 0
+    top = state.messages[0]["content"][1]
+    nested = state.messages[2]["content"][0]["content"][1]
+    assert top == {"type": "text", "text": IMAGE_OMITTED_TEXT}
+    assert nested == {"type": "text", "text": IMAGE_OMITTED_TEXT}
+
+
+def test_reset_to_last_user_turn_keeps_latest_and_heals_epoch():
+    from core.internal_constants import IMAGE_OMITTED_TEXT
+
+    state = ConversationState("c1", max_messages=10)
+    state.add_message("user", "old", discord_id="1")
+    state.add_tool_use_and_results(
+        [{"type": "tool_use", "id": "call_1", "name": "a", "input": {}}],
+        [{"type": "tool_result", "tool_use_id": "call_1", "content": "result"}],
+    )
+    state.add_message("user", [
+        {"type": "text", "text": "latest"},
+        {"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": "AAAA",
+        }},
+    ], attachment_ids=["a1"], discord_id="2")
+    state.record_usage(12345, state.seed_epoch)
+    epoch = state.seed_epoch
+
+    dropped = state.reset_to_last_user_turn()
+
+    assert dropped == 3
+    assert len(state.messages) == 1
+    assert state.messages[0]["content"][0]["text"] == "latest"
+    assert state.messages[0]["content"][1] == {
+        "type": "text", "text": IMAGE_OMITTED_TEXT,
+    }
+    assert list(state.held) == ["2"]
+    assert state.session_input_tokens == 0
+    assert state.seed_epoch == epoch + 1

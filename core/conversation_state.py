@@ -12,7 +12,11 @@ import logging
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 
-from core.internal_constants import TOOL_STUB_TEXT, TOOL_STUB_MIN_CHARS
+from core.internal_constants import (
+    IMAGE_OMITTED_TEXT,
+    TOOL_STUB_TEXT,
+    TOOL_STUB_MIN_CHARS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -256,6 +260,79 @@ class ConversationState:
             f"Session reseeded for channel {self.channel_id}: "
             f"{len(self.messages)} messages kept"
         )
+
+    def strip_images(self) -> int:
+        """Replace persisted image blocks with a text placeholder.
+
+        Covers top-level image blocks and images nested inside tool_result
+        content. Idempotent. Returns the number of blocks replaced.
+        """
+        def _strip_blocks(blocks: list) -> int:
+            count = 0
+            for i, block in enumerate(blocks):
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "image":
+                    blocks[i] = {"type": "text", "text": IMAGE_OMITTED_TEXT}
+                    count += 1
+                elif (block.get("type") == "tool_result"
+                      and isinstance(block.get("content"), list)):
+                    count += _strip_blocks(block["content"])
+            return count
+
+        removed = 0
+        for msg in self.messages:
+            content = msg.get("content")
+            if isinstance(content, list):
+                removed += _strip_blocks(content)
+        if removed:
+            self.last_updated = datetime.utcnow()
+            logger.info(
+                f"Replaced {removed} image block(s) with placeholder in channel {self.channel_id}"
+            )
+        return removed
+
+    def reset_to_last_user_turn(self) -> int:
+        """Drop history before the newest plain user message (state self-heal).
+
+        Last-resort recovery after the provider rejects the replayed history:
+        keeps only the latest non-tool user turn (with images replaced by a
+        placeholder), clears tool history, prunes held copies, and starts a
+        fresh usage epoch. Returns the number of messages dropped.
+        """
+        keep_idx = None
+        for i in range(len(self.messages) - 1, -1, -1):
+            msg = self.messages[i]
+            if msg.get("role") != "user" or msg.get("message_type") == "tool_result":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and not content.strip():
+                continue
+            if isinstance(content, list) and not content:
+                continue
+            keep_idx = i
+            break
+
+        if keep_idx is None:
+            dropped = len(self.messages)
+            self.messages = []
+            self.held = {}
+        else:
+            kept = self.messages[keep_idx]
+            dropped = len(self.messages) - 1
+            self.messages = [kept]
+            self.strip_images()
+            self.held = {k: v for k, v in self.held.items() if v is kept}
+
+        self.session_started_at = datetime.utcnow()
+        self.session_input_tokens = 0
+        self.seed_epoch += 1
+        self.last_updated = datetime.utcnow()
+        logger.info(
+            f"Conversation state reset to last user turn for channel {self.channel_id}: "
+            f"{dropped} message(s) dropped, {len(self.messages)} kept"
+        )
+        return dropped
 
     def stub_old_tool_results(self, keep_turns: int) -> int:
         """

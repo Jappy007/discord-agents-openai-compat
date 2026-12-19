@@ -49,9 +49,11 @@ class FakeCompletions:
     def __init__(self, outcomes):
         self.outcomes = list(outcomes)
         self.calls = 0
+        self.requests = []
 
     async def create(self, **kwargs):
         self.calls += 1
+        self.requests.append(kwargs)
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
@@ -197,6 +199,187 @@ def test_summarize_error_is_short_and_keeps_ray_id():
 
     assert summary == "HTTP 502, origin_bad_gateway, ray a634617698c6b354"
     assert "x" * 2000 not in summary
+
+
+def prefill_validation_error():
+    return make_error(400, {
+        "error": {
+            "message": "The model rejected the request parameters. (request id: x)",
+            "type": "invalid_request_error",
+            "param": "",
+            "code": "prefill_validation",
+        },
+        "id": 45112,
+        "org_id": "",
+        "role": 1,
+    })
+
+
+def test_is_request_validation_error_recognizes_prefill_and_strict_codes():
+    assert provider.is_request_validation_error(prefill_validation_error())
+    assert provider.is_request_validation_error(make_error(400, {
+        "error": {"code": "11133", "message": "empty tool call id"},
+    }))
+    assert not provider.is_request_validation_error(make_error(400, {
+        "error": {"code": "model_not_found", "message": "unknown model"},
+    }))
+    assert not provider.is_request_validation_error(make_error(500, {
+        "error": {"code": "prefill_validation"},
+    }))
+
+
+async def test_prefill_validation_retries_without_images(monkeypatch):
+    client = FakeClient([prefill_validation_error(), "ok"])
+    request = {
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64,AAAA",
+                }},
+            ]},
+        ],
+    }
+
+    result, recovery = await provider._create_completion_with_recovery(
+        client, provider.RetryPolicy(max_retries=2, cooldown=60.0), request)
+
+    assert result == "ok"
+    assert recovery == "strip_images"
+    assert client.chat.completions.calls == 2
+    retry_parts = client.chat.completions.requests[1]["messages"][1]["content"]
+    assert all(part.get("type") != "image_url" for part in retry_parts)
+    assert any(part.get("text") == provider.IMAGE_OMITTED_TEXT for part in retry_parts)
+    # Original request dict is not mutated.
+    assert request["messages"][1]["content"][1]["type"] == "image_url"
+
+
+async def test_prefill_validation_without_images_uses_minimal_prefill(monkeypatch):
+    client = FakeClient([prefill_validation_error(), "ok"])
+    request = {
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": "latest"},
+        ],
+    }
+
+    result, recovery = await provider._create_completion_with_recovery(
+        client, provider.RetryPolicy(max_retries=2, cooldown=60.0), request)
+
+    assert result == "ok"
+    assert recovery == "minimal_prefill"
+    assert client.chat.completions.calls == 2
+    retry = client.chat.completions.requests[1]
+    assert [m["role"] for m in retry["messages"]] == ["system", "user"]
+    assert retry["messages"][1]["content"] == "latest"
+
+
+async def test_prefill_validation_images_then_minimal_prefill(monkeypatch):
+    client = FakeClient([prefill_validation_error(), prefill_validation_error(), "ok"])
+    request = {
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "latest"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]},
+        ],
+    }
+
+    result, recovery = await provider._create_completion_with_recovery(
+        client, provider.RetryPolicy(max_retries=2, cooldown=60.0), request)
+
+    assert result == "ok"
+    assert recovery == "minimal_prefill"
+    assert client.chat.completions.calls == 3
+    second = client.chat.completions.requests[1]["messages"]
+    assert all(
+        part.get("type") != "image_url"
+        for m in second if isinstance(m.get("content"), list)
+        for part in m["content"]
+    )
+    assert any(
+        part.get("text") == provider.IMAGE_OMITTED_TEXT
+        for m in second if isinstance(m.get("content"), list)
+        for part in m["content"]
+    )
+    third = client.chat.completions.requests[2]["messages"]
+    assert [m["role"] for m in third] == ["system", "user"]
+    assert all(
+        part.get("type") != "image_url"
+        for m in third if isinstance(m.get("content"), list)
+        for part in m["content"]
+    )
+
+
+async def test_non_validation_400_is_not_recovery_retried(monkeypatch):
+    client = FakeClient([make_error(400, {
+        "error": {"code": "model_not_found", "message": "no such model"},
+    })])
+
+    with pytest.raises(APIStatusError):
+        await provider._create_completion_with_recovery(
+            client, provider.RetryPolicy(max_retries=2, cooldown=60.0),
+            {"model": "m", "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"},
+            ]})
+
+    assert client.chat.completions.calls == 1
+
+
+async def test_prefill_validation_with_no_smaller_request_reraises(caplog):
+    client = FakeClient([prefill_validation_error()])
+    request = {
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+        ],
+    }
+
+    with pytest.raises(APIStatusError):
+        await provider._create_completion_with_recovery(
+            client, provider.RetryPolicy(max_retries=2, cooldown=60.0), request)
+
+    assert client.chat.completions.calls == 1
+    assert "prefill_validation" in caplog.text
+    assert "messages=2" in caplog.text
+
+
+async def test_stream_surfaces_recovered_via_on_internal_response(monkeypatch):
+    completion = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(content="hello", tool_calls=None),
+            finish_reason="stop",
+        )],
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2),
+        model="m",
+    )
+    client = FakeClient([prefill_validation_error(), completion])
+    stream = provider._FinalMessageStream(
+        client,
+        {"model": "m", "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]},
+        ]},
+        provider.RetryPolicy(max_retries=2, cooldown=60.0),
+    )
+
+    response = await stream.get_final_message()
+
+    assert response.recovered_via == "strip_images"
+    assert response.content[0].text == "hello"
 
 
 def test_client_disables_sdk_retries_and_reads_policy(monkeypatch):

@@ -1812,6 +1812,30 @@ class ReactiveEngine:
                 ) as api_stream:
                     response = await api_stream.get_final_message()
 
+            recovered_via = getattr(response, "recovered_via", None)
+            if recovered_via and conversation_state:
+                try:
+                    if recovered_via == "strip_images":
+                        changed = conversation_state.strip_images()
+                        logger.warning(
+                            f"Request recovered from prefill_validation without images"
+                            f"{log_suffix} ({changed} image block(s) replaced in state)"
+                        )
+                    elif recovered_via == "minimal_prefill":
+                        dropped = conversation_state.reset_to_last_user_turn()
+                        logger.warning(
+                            f"Request recovered from prefill_validation with minimal "
+                            f"prefill{log_suffix} ({dropped} state message(s) dropped)"
+                        )
+                    if self.conversation_state_manager:
+                        await self.conversation_state_manager.save(conversation_state)
+                    api_params["messages"] = conversation_state.get_messages_for_api()
+                except Exception as e:
+                    logger.error(
+                        f"Failed to heal conversation state after {recovered_via}{log_suffix}: {e}",
+                        exc_info=True,
+                    )
+
             result.usage = getattr(response, "usage", None)
             result.total_usage = _accumulate_usage(result.total_usage, result.usage)
 
