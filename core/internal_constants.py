@@ -54,6 +54,13 @@ MODEL_CATALOG = {
     "gpt-4.1-nano":   {"output": 32_768, "input": 0.10, "cache_read": 0.025, "output_price": 0.40},
     "o3-mini":        {"output": 100_000, "input": 1.10, "cache_read": 0.55, "output_price": 4.40},
     "o4-mini":        {"output": 100_000, "input": 1.10, "cache_read": 0.275, "output_price": 4.40},
+    # Free-tier flash lanes. models.dev lists the OpenCode free editions as
+    # 200k context / 32k output (the paid canonical models are far larger).
+    # TokenRouter's catalog does not publish limits for these ids, so use the
+    # free-tier output ceiling rather than the generic 16k default.
+    "deepseek/deepseek-v4.1-flash-1214-free": {"output": 32_000},
+    "deepseek/deepseek-v4.1-flash-1017-free": {"output": 32_000},
+    "z-ai/glm-5.3-flash-free":                {"output": 32_000},
 }
 
 

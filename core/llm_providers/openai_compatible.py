@@ -127,19 +127,26 @@ def summarize_api_error(exc: Exception) -> str:
 # strict gateway validator" rather than a transient failure. Some hosted
 # gateways (notably WorkBuddy/CodeBuddy-style proxies and the hosted
 # TokenRouter endpoint's `prefill_validation` code) use these phrasings.
+# Image-format rejections belong here too: the fix is to omit the images, not
+# to retry the identical body (e.g. InferHub rejects image/webp with
+# `invalid_multimodal_input`).
 _VALIDATION_400_HINTS = (
     "prefill_validation",
     "invalid request parameters",
     "rejected the request parameters",
     "rejected by the model provider",
     "tool calls and tool results do not match",
+    "invalid_multimodal_input",
+    "unsupported image format",
+    "unsupported image media type",
+    "image format not supported",
     "11133",
     "11148",
 )
 
 
 def is_request_validation_error(exc: Exception) -> bool:
-    """Whether a 400 looks like a request/prefill validation rejection."""
+    """Whether a 400 looks like a request/prefill/image validation rejection."""
     if not isinstance(exc, APIStatusError) or exc.status_code != 400:
         return False
     detail = _error_detail(exc)
@@ -164,6 +171,7 @@ def describe_request(request: dict) -> str:
     total_chars = 0
     image_count = 0
     image_bytes = 0
+    image_formats: Dict[str, int] = {}
     tool_call_count = 0
     call_ids: List[str] = []
     tail: List[str] = []
@@ -198,6 +206,19 @@ def describe_request(request: dict) -> str:
                             image_bytes += len(url)
                         elif isinstance(data, str):
                             image_bytes += len(data)
+                        # Media type only - never the data URL or base64 body.
+                        media_type = image.get("media_type")
+                        if isinstance(media_type, str) and media_type:
+                            fmt = media_type.split(";", 1)[0].lower()
+                        elif isinstance(url, str) and url.startswith("data:"):
+                            fmt = url.split(";", 1)[0][5:].lower() or "data"
+                        elif isinstance(url, str):
+                            fmt = "url"
+                        elif isinstance(data, str):
+                            fmt = "base64"
+                        else:
+                            fmt = "?"
+                        image_formats[fmt] = image_formats.get(fmt, 0) + 1
                 else:
                     total_chars += len(json.dumps(part, default=str))
             label.append("list[" + ",".join(part_types) + "]")
@@ -222,12 +243,23 @@ def describe_request(request: dict) -> str:
 
     duplicate_ids = len(call_ids) - len(set(i for i in call_ids if i))
     empty_ids = sum(1 for i in call_ids if not i)
+    tool_names = []
+    for tool in request.get("tools") or []:
+        if isinstance(tool, dict):
+            function = tool.get("function")
+            if isinstance(function, dict):
+                name = function.get("name")
+                if name:
+                    tool_names.append(str(name))
+    duplicate_tool_names = len(tool_names) - len(set(tool_names))
     return (
         f"model={request.get('model')!r} max_tokens={request.get('max_tokens')} "
         f"messages={len(messages)} roles={role_counts} "
-        f"tools={len(request.get('tools') or [])} chars={total_chars} "
+        f"tools={len(request.get('tools') or [])} "
+        f"duplicate_tool_names={duplicate_tool_names} chars={total_chars} "
         f"est_tokens~={total_chars // 4} images={image_count} "
-        f"image_b64_bytes={image_bytes} tool_calls={tool_call_count} "
+        f"image_formats={image_formats} image_b64_bytes={image_bytes} "
+        f"tool_calls={tool_call_count} "
         f"duplicate_tool_call_ids={duplicate_ids} empty_tool_call_ids={empty_ids} "
         f"tail=[{' > '.join(tail[-5:])}]"
     )
@@ -327,10 +359,11 @@ def _minimal_prefill_request(request: dict) -> Optional[dict]:
 
 
 async def _create_completion_with_recovery(client: AsyncOpenAI, policy: RetryPolicy, request: dict):
-    """Send a request, falling back on request/prefill validation 400s.
+    """Send a request, falling back on request/prefill/image validation 400s.
 
     Strict gateways can reject a whole history for reasons remote to the
-    current turn (an old inline image, an oversized/poisoned flushed prefix).
+    current turn (an old inline image, an oversized/poisoned flushed prefix,
+    or an image format the endpoint cannot decode, such as image/webp).
     Retrying the identical body is pointless, so on a validation 400 we try
     progressively minimal requests: first without inline images, then with
     only the system prompt and latest user turn.
@@ -348,8 +381,8 @@ async def _create_completion_with_recovery(client: AsyncOpenAI, policy: RetryPol
     stripped_request, removed = _strip_images_from_request(request)
     if removed:
         logger.warning(
-            "Model rejected request as prefill_validation; retrying without %d image(s)",
-            removed,
+            "Model rejected request (%s); retrying without %d image(s)",
+            summarize_api_error(current_error), removed,
         )
         try:
             return await _request_completion(client, policy, stripped_request), "strip_images"
@@ -362,9 +395,9 @@ async def _create_completion_with_recovery(client: AsyncOpenAI, policy: RetryPol
     if (minimal_request is not None
             and minimal_request.get("messages") != request.get("messages")):
         logger.warning(
-            "Model rejected request as prefill_validation; retrying with minimal "
-            "prefill (%d message(s))",
-            len(minimal_request["messages"]),
+            "Model rejected request (%s); retrying with minimal prefill "
+            "(%d message(s))",
+            summarize_api_error(current_error), len(minimal_request["messages"]),
         )
         try:
             return await _request_completion(client, policy, minimal_request), "minimal_prefill"
@@ -677,10 +710,15 @@ def internal_tools_to_openai(tools: Optional[List[dict]]) -> List[dict]:
     if not tools:
         return []
     openai_tools = []
+    seen_names = set()
     for tool in tools:
         name = tool.get("name")
         if not name:
             continue
+        if name in seen_names:
+            logger.warning("Dropping duplicate tool definition %r from OpenAI request", name)
+            continue
+        seen_names.add(name)
         openai_tools.append({
             "type": "function",
             "function": {

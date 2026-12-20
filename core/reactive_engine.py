@@ -1259,11 +1259,6 @@ class ReactiveEngine:
         except Exception:
             pass  # youtube-transcript-api not installed
 
-        # Reactions: lightweight acknowledgments without full replies
-        from tools.reaction_tools import get_add_reaction_tool, get_remove_reaction_tool
-        tools.append(get_add_reaction_tool())
-        tools.append(get_remove_reaction_tool())
-
         if self.web_search_enabled:
             # Client-side web tools - see tools/client_web_tools.py and the
             # dispatch in _dispatch_tool_calls.

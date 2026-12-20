@@ -215,6 +215,15 @@ def prefill_validation_error():
     })
 
 
+def invalid_image_format_error():
+    return make_error(400, {
+        "code": "invalid_multimodal_input",
+        "message": "unsupported image format: 'image/webp'",
+        "param": "messages",
+        "type": "invalid_request_error",
+    })
+
+
 def test_is_request_validation_error_recognizes_prefill_and_strict_codes():
     assert provider.is_request_validation_error(prefill_validation_error())
     assert provider.is_request_validation_error(make_error(400, {
@@ -226,6 +235,42 @@ def test_is_request_validation_error_recognizes_prefill_and_strict_codes():
     assert not provider.is_request_validation_error(make_error(500, {
         "error": {"code": "prefill_validation"},
     }))
+
+
+def test_is_request_validation_error_recognizes_unsupported_image_formats():
+    assert provider.is_request_validation_error(invalid_image_format_error())
+
+
+async def test_unsupported_image_format_retries_without_images(monkeypatch):
+    client = FakeClient([invalid_image_format_error(), "ok"])
+    request = {
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "latest"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/webp;base64,AAAA",
+                }},
+            ]},
+        ],
+    }
+
+    result, recovery = await provider._create_completion_with_recovery(
+        client, provider.RetryPolicy(max_retries=2, cooldown=60.0), request)
+
+    assert result == "ok"
+    assert recovery == "strip_images"
+    assert client.chat.completions.calls == 2
+    retry = client.chat.completions.requests[1]
+    assert all(
+        part.get("type") != "image_url"
+        for msg in retry["messages"] if isinstance(msg.get("content"), list)
+        for part in msg["content"]
+    )
+    # The original request stays untouched for the state-heal comparison.
+    assert request["messages"][2]["content"][1]["type"] == "image_url"
 
 
 async def test_prefill_validation_retries_without_images(monkeypatch):

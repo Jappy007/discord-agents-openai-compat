@@ -31,8 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synthesized result (or is healed from persisted state), orphan tool results
   and empty turns are dropped, empty tool-call ids are replaced, duplicate
   tool-call ids are rewritten consistently across their results, empty tool
-  names are repaired, non-JSON/non-object tool arguments are normalized, and a
-  request never ends on an assistant prefill. Unknown/unavailable tool calls
+  names are repaired, non-JSON/non-object tool arguments are normalized,
+  duplicate tool definitions are dropped before serialization, and a request
+  never ends on an assistant prefill. The engine no longer appends the
+  reaction tools twice (duplicate function names are rejected by strict
+  gateways as a parameter-validation 400). Unknown/unavailable tool calls
   in the engine now return an error `tool_result` instead of leaving the
   assistant turn unpaired. Gateways that validate the full prompt prefix and
   reject requests with `prefill_validation` (seen on periodic checks after a
@@ -42,6 +45,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prefill. When a fallback succeeds, the channel's persisted state is healed to
   match (`strip_images` or `reset_to_last_user_turn`) so the next turn is not
   poisoned again. Error summaries now surface nested gateway codes.
+- **Unsupported image formats no longer fail a whole turn.** Gateways that
+  reject inline images (e.g. InferHub's `invalid_multimodal_input` for
+  `image/webp`) now take the same recovery path as prefill validation: retry
+  without images, then with a minimal system + latest-user prefill, and heal
+  the persisted state. Diagnostics now report image media types without
+  logging any image bytes or URLs.
+- **Free flash lanes use their documented output ceiling.** `max_tokens` for
+  `deepseek/deepseek-v4.1-flash-1214-free`,
+  `deepseek/deepseek-v4.1-flash-1017-free`, and `z-ai/glm-5.3-flash-free` is
+  derived from a 32k output budget (models.dev free-tier listing) instead of
+  the generic 16k default.
 - **Episode distillation survives tool-heavy transcripts.** Tool results used
   to be repr'd into the distillation prompt as raw browser snapshots, which
   both inflated the span-mass estimate and made the model return truncated

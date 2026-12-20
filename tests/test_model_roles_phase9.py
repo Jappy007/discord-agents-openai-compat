@@ -93,6 +93,17 @@ def test_catalog_output_ceilings_and_unknown_fallback():
     assert model_max_output("unknown-model") == MODEL_MAX_OUTPUT_DEFAULT
 
 
+def test_free_flash_models_have_output_ceilings():
+    # TokenRouter free lanes must not fall back to the generic 16k default.
+    for model in (
+        "deepseek/deepseek-v4.1-flash-1214-free",
+        "deepseek/deepseek-v4.1-flash-1017-free",
+        "z-ai/glm-5.3-flash-free",
+    ):
+        assert model_max_output(model) == 32_000, model
+    assert model_max_output("deepseek/deepseek-v4.1-flash-1214") == MODEL_MAX_OUTPUT_DEFAULT
+
+
 def test_catalog_prices_and_unknown_model():
     price = model_price("gpt-4o-mini")
     assert price["input"] == 0.15

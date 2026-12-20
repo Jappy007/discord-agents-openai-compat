@@ -190,11 +190,54 @@ def test_describe_request_reports_shape_without_content_or_base64():
     assert "messages=3" in summary
     assert "tools=1" in summary
     assert "images=1" in summary
+    assert "image_formats={'image/png': 1}" in summary
     assert "duplicate_tool_call_ids=1" in summary
     assert "est_tokens~=" in summary
     assert "SUPER_SECRET_SYSTEM_PROMPT" not in summary
     assert "SECRET_USER_TEXT" not in summary
     assert "AAAA" not in summary
+
+
+def test_describe_request_reports_image_formats_without_payload():
+    summary = provider.describe_request({
+        "model": "m",
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/webp;base64," + ("BBBB" * 100)}},
+        ]}],
+    })
+
+    assert "image_formats={'image/webp': 1}" in summary
+    assert "BBBB" not in summary
+    assert "webp;base64" not in summary
+
+
+def test_duplicate_tool_names_are_dropped_from_openai_request():
+    tools = provider.internal_tools_to_openai([
+        {"name": "add_reaction", "description": "first",
+         "input_schema": {"type": "object", "properties": {}}},
+        {"name": "add_reaction", "description": "duplicate",
+         "input_schema": {"type": "object", "properties": {}}},
+        {"name": "send_message", "description": "send",
+         "input_schema": {"type": "object", "properties": {}}},
+    ])
+
+    assert [t["function"]["name"] for t in tools] == ["add_reaction", "send_message"]
+    assert tools[0]["function"]["description"] == "first"
+
+
+def test_describe_request_counts_duplicate_tool_names():
+    summary = provider.describe_request({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"type": "function", "function": {"name": "same"}},
+            {"type": "function", "function": {"name": "same"}},
+            {"type": "function", "function": {"name": "other"}},
+        ],
+    })
+
+    assert "tools=3" in summary
+    assert "duplicate_tool_names=1" in summary
 
 
 def test_unknown_tool_call_gets_error_result():
